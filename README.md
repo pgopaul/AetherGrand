@@ -3,6 +3,15 @@
 A physically modelled concert grand piano (VST3 and standalone app), built with JUCE. It contains no samples: every
 sound is computed.
 
+## Download and play (Windows)
+
+You don't need to build anything. Get the ZIP from the [latest release](https://github.com/pgopaul/AetherGrand/releases/latest) and unzip it.
+
+- **Just try it:** run `AetherGrand.exe` and click the on-screen keys, or play a MIDI keyboard.
+- **In your music software (DAW):** copy the whole `AetherGrand.vst3` folder into `C:\Program Files\Common Files\VST3`, then rescan plugins.
+
+The app is not code-signed, so Windows may show a warning the first time you run it. `READ ME FIRST.txt` in the ZIP explains this.
+
 ## How it works
 
 1. **Hammer:** a nonlinear felt hammer is simulated striking the string, so brightness and attack follow from how hard you play.

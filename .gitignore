@@ -1,6 +1,7 @@
 # Build output
 /build/
 /dist/
+/release/
 *.exe
 *.obj
 
