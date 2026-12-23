@@ -35,3 +35,12 @@ Each is a single C++ file; for example, `cl /O2 /EHsc /std:c++17 /I src tests\ds
 - `tests/play_events.cpp`: plays a timed note list and records it to WAV.
 
 `demo_concert_grand.wav` is a short demo rendered by the engine.
+
+## Licence
+
+Copyright (C) 2026 pgopaul
+
+AetherGrand is free software: you can redistribute it and/or modify it under the terms of the
+[GNU Affero General Public License, version 3](LICENSE). It is distributed without any warranty.
+
+It is built with [JUCE](https://juce.com), used here under the AGPLv3, which includes the Steinberg VST3 SDK (MIT licence).
