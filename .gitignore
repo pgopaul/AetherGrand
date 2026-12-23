@@ -1,0 +1,12 @@
+# Build output
+/build/
+/dist/
+*.exe
+*.obj
+
+# Recordings used only for analysis, and audio derived from them (not ours to redistribute)
+/reference/
+/comparison/
+
+/_backup_original/
+__pycache__/
