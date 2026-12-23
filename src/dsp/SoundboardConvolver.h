@@ -1,291 +1,218 @@
 #pragma once
 
-#include <algorithm>
-#include <array>
-#include <cmath>
+#include "PianoPhysics.h"
+#include "Simd.h"
 #include <complex>
-#include <cstdint>
 #include <vector>
 
 namespace aether {
 
-// Ultra-low-latency (1.3ms = physical bridge-to-rim acoustic travel time!) Uniformly Partitioned FFT Convolver
-// + Physical 2D Sitka Spruce Grand Piano Soundboard & Rim/Lid Impulse Response Synthesizer.
-// Synthesizes a tight, woody, stereo 85ms acoustic grand piano cabinet IR on prepare() — ZERO external WAV files!
+// Synthesised soundboard: ~400 plate modes from 46 Hz up, with the damping of real spruce (roughly
+// 0.8 s in the bass, tens of ms in the treble). Two bridge inputs (bass end / treble end) radiate to
+// two listening positions through the same modes with different mode-shape values.
+// Run as a uniformly partitioned FFT convolution; latency is one 64-sample block.
 class SoundboardConvolver {
 public:
-    static constexpr int kBlockSize = 64;          // 1.33 ms at 48 kHz -> zero double-attack slap!
-    static constexpr int kFftSize = kBlockSize * 2; // 128
-    static constexpr int kNumPartitions = 64;       // 64 * 64 = 4096 samples (~85 ms tight spruce wood body)
-    static constexpr int kIrLength = kBlockSize * kNumPartitions;
-    static constexpr int kNumBins = kFftSize / 2 + 1;
-
-    using Complex = std::complex<float>;
+    static constexpr int kBlock = kChunk;
+    static constexpr int kFft = kBlock * 2;
+    static constexpr int kBins = kBlock + 4;    // 65 used, padded to a multiple of 4
+    static constexpr double kSeconds = 0.6;
 
     void prepare(double sr) {
         sampleRate = std::max(22050.0, sr);
-        synthesizeSpruceSoundboardIR();
+        for (int i = 0; i < kBlock; ++i)
+            twiddle[i] = std::polar(1.0f, static_cast<float>(-kTwoPi * i / kFft));
+        buildModes();
+        buildImpulseResponses();
         reset();
     }
 
     void reset() {
-        inPos = 0;
-        fdlHead = 0;
-        inBufL.fill(0.0f);
-        inBufR.fill(0.0f);
-        overlapL.fill(0.0f);
-        overlapR.fill(0.0f);
-        outRingL.fill(0.0f);
-        outRingR.fill(0.0f);
-        for (int p = 0; p < kNumPartitions; ++p) {
-            fdlL[p].fill(Complex(0.0f, 0.0f));
-            fdlR[p].fill(Complex(0.0f, 0.0f));
-        }
+        pos = head = 0;
+        for (auto& c : inBuf) c.fill(0.0f);
+        for (auto& c : prevIn) c.fill(0.0f);
+        for (auto& c : outBuf) c.fill(0.0f);
+        for (auto& s : hist) std::fill(s.begin(), s.end(), F4());
     }
 
-    inline void processStereo(float& l, float& r, float bodyAmount) {
-        const float rawL = l;
-        const float rawR = r;
+    // Samples until the next internal block boundary; process() must not be asked for more.
+    int samplesToBoundary() const { return kBlock - pos; }
 
-        inBufL[inPos] = rawL;
-        inBufR[inPos] = rawR;
-
-        const float bodyL = outRingL[inPos];
-        const float bodyR = outRingR[inPos];
-
-        ++inPos;
-        if (inPos >= kBlockSize) {
-            processPartitionBlock();
-            inPos = 0;
+    void process(const float* a, const float* b, float* l, float* r, int n) {
+        for (int i = 0; i < n; ++i) {
+            inBuf[0][pos + i] = a[i]; inBuf[1][pos + i] = b[i];
+            l[i] = outBuf[0][pos + i]; r[i] = outBuf[1][pos + i];
         }
+        pos += n;
+        if (pos >= kBlock) { runBlock(); pos = 0; }
+    }
 
-        // Seamless blend of direct bridge wave + 1.3ms-coupled 2D spruce soundboard & wooden rim radiation
-        const float wet = 0.30f + 0.62f * std::clamp(bodyAmount, 0.0f, 1.0f);
-        const float dry = 1.0f - 0.32f * wet;
-        l = rawL * dry + bodyL * wet;
-        r = rawR * dry + bodyR * wet;
+    // |H|^2 averaged over both outputs for a source feeding the inputs with gains ga, gb
+    double powerAt(double hz, double ga, double gb) const {
+        const double w = kTwoPi * hz;
+        std::complex<double> h[2] = {};
+        for (const auto& m : modes) {
+            const std::complex<double> den(m.alpha * m.alpha + m.w * m.w - w * w, 2.0 * m.alpha * w);
+            const std::complex<double> base = m.w / den * std::polar(1.0, -w * m.delay);
+            for (int o = 0; o < 2; ++o) h[o] += base * (ga * m.amp[0][o] + gb * m.amp[1][o]);
+        }
+        return 0.5 * (std::norm(h[0]) + std::norm(h[1]));
+    }
+
+    // Average radiated response (bridge force -> pressure) the mode amplitudes are built to follow
+    static double radiation(double f) {
+        const double hp = f * f / (f * f + 74.0 * 74.0);
+        return hp / std::pow(1.0 + std::pow(f / 5000.0, 2.0), 0.6);
     }
 
 private:
-    static void fftInPlace(std::array<Complex, kFftSize>& a, bool inverse) {
-        int j = 0;
-        for (int i = 1; i < kFftSize; ++i) {
-            int bit = kFftSize >> 1;
+    using Cf = std::complex<float>;
+    struct Mode { double w, alpha, delay, amp[2][2]; };
+
+    void buildModes() {
+        modes.clear();
+        uint32_t i = 0;
+        double f = 46.0;
+        while (f < std::min(13000.0, 0.45 * sampleRate)) {
+            ++i;
+            const double density = 0.050 * f / (f + 45.0);             // modes per Hz
+            const double t60 = std::min(0.85, 0.72 * std::pow(100.0 / f, 0.72));
+            Mode m{};
+            m.alpha = 6.9078 / t60;
+            m.w = kTwoPi * f;
+            m.delay = 0.0011 * hash01(i, 3);
+            const double a = radiation(f) * std::sqrt(8.0 * m.alpha / density) * 0.5;
+            const double corr = std::exp(-f / 450.0);                  // mics agree only at low frequency
+            const double side = std::min(1.0, f / 350.0);
+            for (int in = 0; in < 2; ++in) {
+                const double s0 = shape(i, 20 + in * 8), s1 = shape(i, 21 + in * 8);
+                const double near = 1.0, far = 1.0 - 0.38 * side;
+                m.amp[in][0] = a * s0 * (in == 0 ? near : far);
+                m.amp[in][1] = a * (corr * s0 + std::sqrt(1.0 - corr * corr) * s1) * (in == 0 ? far : near);
+            }
+            modes.push_back(m);
+            f += (0.55 + 0.9 * hash01(i, 9)) / density;
+        }
+    }
+
+    // Mode shape value: random sign, magnitude kept away from zero so no key falls into a hole
+    static double shape(uint32_t i, uint32_t salt) {
+        const double u = hashBipolar(i, salt);
+        return (u < 0.0 ? -1.0 : 1.0) * (0.55 + 0.80 * std::abs(u));
+    }
+
+    void buildImpulseResponses() {
+        const int len = static_cast<int>(kSeconds * sampleRate);
+        parts = (len + kBlock - 1) / kBlock;
+        std::vector<double> ir[2][2];
+        for (auto& x : ir) for (auto& y : x) y.assign(static_cast<size_t>(parts) * kBlock, 0.0);
+        for (const auto& m : modes) {
+            const double t0 = m.delay * sampleRate;
+            const int start = static_cast<int>(std::ceil(t0));
+            const std::complex<double> rot = std::exp(std::complex<double>(-m.alpha, m.w) / sampleRate);
+            std::complex<double> z = std::exp(std::complex<double>(-m.alpha, m.w) * ((start - t0) / sampleRate));
+            const int stop = std::min(parts * kBlock, start + static_cast<int>(1.5 * 6.9078 / m.alpha * sampleRate));
+            for (int n = start; n < stop; ++n, z *= rot)
+                for (int i = 0; i < 2; ++i) for (int o = 0; o < 2; ++o) ir[i][o][n] += m.amp[i][o] * z.imag();
+        }
+        const int total = parts * kBlock, fade = total / 4;
+        for (auto& x : ir) for (auto& y : x) for (int n = 0; n < fade; ++n) {
+            const double u = static_cast<double>(n) / fade;
+            y[total - 1 - n] *= u * u * (3.0 - 2.0 * u);
+        }
+
+        const size_t groups = static_cast<size_t>(parts) * (kBins / 4) * 2;
+        for (auto& h : hist) h.assign(groups, F4());
+        std::array<Cf, kFft> buf;
+        for (int i = 0; i < 2; ++i) for (int o = 0; o < 2; ++o) {
+            irSpec[i][o].assign(groups, F4());
+            for (int p = 0; p < parts; ++p) {
+                buf.fill(Cf());
+                for (int n = 0; n < kBlock; ++n)
+                    buf[n] = static_cast<float>(ir[i][o][static_cast<size_t>(p) * kBlock + n] / sampleRate);
+                fft(buf, false);
+                storeSpec(buf, &irSpec[i][o][static_cast<size_t>(p) * (kBins / 4) * 2]);
+            }
+        }
+    }
+
+    // Layout per partition: [re x4][im x4] repeated kBins/4 times
+    static void storeSpec(const std::array<Cf, kFft>& b, F4* dst) {
+        alignas(16) float re[4], im[4];
+        for (int g = 0; g < kBins / 4; ++g) {
+            for (int k = 0; k < 4; ++k) {
+                const int bin = g * 4 + k;
+                re[k] = bin <= kBlock ? b[bin].real() : 0.0f;
+                im[k] = bin <= kBlock ? b[bin].imag() : 0.0f;
+            }
+            dst[2 * g] = F4::load(re); dst[2 * g + 1] = F4::load(im);
+        }
+    }
+
+    void fft(std::array<Cf, kFft>& a, bool inverse) const {
+        for (int i = 1, j = 0; i < kFft; ++i) {
+            int bit = kFft >> 1;
             for (; j & bit; bit >>= 1) j ^= bit;
             j ^= bit;
             if (i < j) std::swap(a[i], a[j]);
         }
-
-        const double sign = inverse ? 1.0 : -1.0;
-        for (int len = 2; len <= kFftSize; len <<= 1) {
-            const double ang = sign * 2.0 * 3.14159265358979323846 / static_cast<double>(len);
-            const Complex wlen(static_cast<float>(std::cos(ang)), static_cast<float>(std::sin(ang)));
-            for (int i = 0; i < kFftSize; i += len) {
-                Complex w(1.0f, 0.0f);
-                const int half = len >> 1;
+        for (int len = 2; len <= kFft; len <<= 1) {
+            const int half = len / 2, stride = kFft / len;
+            for (int i = 0; i < kFft; i += len)
                 for (int k = 0; k < half; ++k) {
-                    const Complex u = a[i + k];
-                    const Complex v = a[i + k + half] * w;
-                    a[i + k] = u + v;
-                    a[i + k + half] = u - v;
-                    w *= wlen;
+                    const Cf t = twiddle[k * stride];
+                    const float wr = t.real(), wi = inverse ? -t.imag() : t.imag();
+                    const Cf x = a[i + k + half];
+                    const Cf v(x.real() * wr - x.imag() * wi, x.real() * wi + x.imag() * wr);
+                    a[i + k + half] = a[i + k] - v;
+                    a[i + k] += v;
+                }
+        }
+    }
+
+    void runBlock() {
+        constexpr int G = kBins / 4;
+        std::array<Cf, kFft> buf;
+        for (int i = 0; i < 2; ++i) { // overlap-save: previous block followed by the current one
+            for (int n = 0; n < kBlock; ++n) { buf[n] = prevIn[i][n]; buf[n + kBlock] = inBuf[i][n]; }
+            prevIn[i] = inBuf[i];
+            fft(buf, false);
+            storeSpec(buf, &hist[i][static_cast<size_t>(head) * G * 2]);
+        }
+        F4 acc[2][G * 2];
+        for (int p = 0; p < parts; ++p) {
+            int h = head - p; if (h < 0) h += parts;
+            for (int i = 0; i < 2; ++i) {
+                const F4* x = &hist[i][static_cast<size_t>(h) * G * 2];
+                const F4* hl = &irSpec[i][0][static_cast<size_t>(p) * G * 2];
+                const F4* hr = &irSpec[i][1][static_cast<size_t>(p) * G * 2];
+                for (int g = 0; g < G * 2; g += 2) {
+                    acc[0][g]     = acc[0][g]     + x[g] * hl[g] - x[g + 1] * hl[g + 1];
+                    acc[0][g + 1] = acc[0][g + 1] + x[g] * hl[g + 1] + x[g + 1] * hl[g];
+                    acc[1][g]     = acc[1][g]     + x[g] * hr[g] - x[g + 1] * hr[g + 1];
+                    acc[1][g + 1] = acc[1][g + 1] + x[g] * hr[g + 1] + x[g + 1] * hr[g];
                 }
             }
         }
-
-        if (inverse) {
-            const float invN = 1.0f / static_cast<float>(kFftSize);
-            for (int i = 0; i < kFftSize; ++i) a[i] *= invN;
-        }
-    }
-
-    // Mathematically synthesize a clean, tight, woody stereo 9-foot Sitka spruce soundboard + rim + lid IR
-    void synthesizeSpruceSoundboardIR() {
-        std::vector<float> irL(kIrLength, 0.0f);
-        std::vector<float> irR(kIrLength, 0.0f);
-
-        uint32_t rng = 0x57E1A4D1u;
-        auto rand01 = [&rng]() -> double {
-            rng = rng * 1664525u + 1013904223u;
-            return static_cast<double>(rng >> 8) / 16777216.0;
-        };
-
-        // 1. 200 Orthotropic 2D Sitka Spruce Plate & Rib Eigenmodes (105 Hz .. 5600 Hz)
-        // Balanced spectral weighting (no muddy <150Hz boom; strong hollow spruce wood projection 250Hz..3.8kHz!)
-        constexpr int kNumPlateModes = 200;
-        for (int m = 0; m < kNumPlateModes; ++m) {
-            const double u = (static_cast<double>(m) + 0.5 * rand01()) / static_cast<double>(kNumPlateModes);
-            const double freq = 105.0 * std::pow(5600.0 / 105.0, u);
-            if (freq >= sampleRate * 0.44) continue;
-
-            // Tight wooden spruce damping (~55ms at 120Hz down to ~9ms at 4.5kHz)
-            const double t60 = 0.062 * std::pow(120.0 / std::max(105.0, freq), 0.52) * (0.75 + 0.50 * rand01());
-            const double decayRate = 6.9078 / std::max(0.007, t60);
-
-            // Clean spruce soundboard radiation curve: gentle highpass below 180Hz (prevents bass boom!),
-            // rich wooden midrange (280-950 Hz), crisp piano presence (1.3-3.5 kHz)
-            const double hpRoll = freq / std::sqrt(freq * freq + 185.0 * 185.0);
-            const double wBody = hpRoll * (0.90
-                + 0.55 * std::exp(-std::pow(std::log2(freq / 320.0), 2.0) * 1.1)
-                + 0.65 * std::exp(-std::pow(std::log2(freq / 1150.0), 2.0) * 0.9)
-                + 0.60 * std::exp(-std::pow(std::log2(freq / 2600.0), 2.0) * 0.8));
-            const double amp = (0.015 / std::sqrt(freq / 450.0 + 0.6)) * wBody * (0.65 + 0.70 * rand01());
-
-            const double phaseL = rand01() * 6.283185307179586;
-            const double phaseR = phaseL + (rand01() - 0.5) * 3.14159 * std::min(1.0, freq / 380.0);
-            const double panL = 0.75 + 0.50 * rand01();
-            const double panR = 0.75 + 0.50 * rand01();
-
-            const int startSamp = std::clamp(static_cast<int>((0.0001 + 0.0028 * rand01()) * sampleRate), 1, kIrLength - 64);
-            const int maxLen = std::min(kIrLength - startSamp, static_cast<int>(t60 * 1.35 * sampleRate));
-
-            const double w = 6.283185307179586 * freq / sampleRate;
-            const double r = std::exp(-decayRate / sampleRate);
-            const float c = static_cast<float>(std::cos(w) * r);
-            const float s = static_cast<float>(std::sin(w) * r);
-
-            float reL = static_cast<float>(amp * panL * std::cos(phaseL));
-            float imL = static_cast<float>(amp * panL * std::sin(phaseL));
-            float reR = static_cast<float>(amp * panR * std::cos(phaseR));
-            float imR = static_cast<float>(amp * panR * std::sin(phaseR));
-
-            for (int n = 0; n < maxLen; ++n) {
-                irL[startSamp + n] += reL;
-                irR[startSamp + n] += reR;
-                const float nReL = reL * c - imL * s;
-                const float nImL = reL * s + imL * c;
-                reL = nReL; imL = nImL;
-                const float nReR = reR * c - imR * s;
-                const float nImR = reR * s + imR * c;
-                reR = nReR; imR = nImR;
+        head = head + 1 == parts ? 0 : head + 1;
+        for (int o = 0; o < 2; ++o) {
+            alignas(16) float re[4], im[4];
+            for (int g = 0; g < G; ++g) {
+                acc[o][2 * g].store(re); acc[o][2 * g + 1].store(im);
+                for (int k = 0; k < 4 && g * 4 + k <= kBlock; ++k) buf[g * 4 + k] = Cf(re[k], im[k]);
             }
+            for (int k = 1; k < kBlock; ++k) buf[kFft - k] = std::conj(buf[k]);
+            fft(buf, true);
+            for (int n = 0; n < kBlock; ++n) outBuf[o][n] = buf[n + kBlock].real() * (1.0f / kFft);
         }
-
-        // 2. Curved Maple Rim & Angled Open-Lid Early Acoustic Reflections (0.4ms .. 19ms)
-        constexpr int kNumEarlyTaps = 24;
-        for (int t = 0; t < kNumEarlyTaps; ++t) {
-            const double ms = 0.4 + 18.5 * std::pow(static_cast<double>(t) / kNumEarlyTaps, 1.35) + rand01() * 0.45;
-            const int idxL = std::clamp(static_cast<int>(ms * 0.001 * sampleRate), 2, kIrLength - 8);
-            const int idxR = std::clamp(static_cast<int>((ms + (rand01() - 0.5) * 0.7) * 0.001 * sampleRate), 2, kIrLength - 8);
-            const float signL = (rand01() > 0.5) ? 1.0f : -1.0f;
-            const float signR = (rand01() > 0.5) ? 1.0f : -1.0f;
-            const float tapAmp = static_cast<float>(0.085 * std::exp(-ms / 9.5) * (0.6 + 0.8 * rand01()));
-            irL[idxL - 1] += signL * tapAmp * 0.25f;
-            irL[idxL]     += signL * tapAmp * 0.50f;
-            irL[idxL + 1] += signL * tapAmp * 0.25f;
-            irR[idxR - 1] += signR * tapAmp * 0.25f;
-            irR[idxR]     += signR * tapAmp * 0.50f;
-            irR[idxR + 1] += signR * tapAmp * 0.25f;
-        }
-
-        // 3. Soft woody diffuse cabinet air tail (1.5ms .. 55ms, band-limited 200..3000 Hz)
-        float lpL = 0.0f, lpR = 0.0f;
-        float hpX1L = 0.0f, hpY1L = 0.0f, hpX1R = 0.0f, hpY1R = 0.0f;
-        const float woodLp = static_cast<float>(std::exp(-6.283185307179586 * 2800.0 / sampleRate));
-        const int tailEnd = std::min(kIrLength, static_cast<int>(0.058 * sampleRate));
-        for (int n = static_cast<int>(0.0015 * sampleRate); n < tailEnd; ++n) {
-            const float tSec = static_cast<float>(n) / static_cast<float>(sampleRate);
-            const float env = std::exp(-tSec / 0.018f) * (1.0f - std::exp(-tSec / 0.002f));
-            const float nL = static_cast<float>(rand01() * 2.0 - 1.0) * env * 0.028f;
-            const float nR = static_cast<float>(rand01() * 2.0 - 1.0) * env * 0.028f;
-            lpL = (1.0f - woodLp) * nL + woodLp * lpL;
-            lpR = (1.0f - woodLp) * nR + woodLp * lpR;
-            const float hL = 0.975f * (hpY1L + lpL - hpX1L); hpX1L = lpL; hpY1L = hL;
-            const float hR = 0.975f * (hpY1R + lpR - hpX1R); hpX1R = lpR; hpY1R = hR;
-            irL[n] += hL;
-            irR[n] += hR;
-        }
-
-        // 4. Clean 1-pole highpass on final IR (~100 Hz) + RMS normalization -> ZERO bass boom!
-        float fHpXL = 0.0f, fHpYL = 0.0f, fHpXR = 0.0f, fHpYR = 0.0f;
-        const float hpA = static_cast<float>(std::exp(-6.283185307179586 * 95.0 / sampleRate));
-        double energy = 0.0;
-        for (int n = 0; n < kIrLength; ++n) {
-            const float yL = hpA * (fHpYL + irL[n] - fHpXL); fHpXL = irL[n]; fHpYL = yL; irL[n] = yL;
-            const float yR = hpA * (fHpYR + irR[n] - fHpXR); fHpXR = irR[n]; fHpYR = yR; irR[n] = yR;
-            energy += 0.5 * (irL[n] * irL[n] + irR[n] * irR[n]);
-        }
-        const float norm = static_cast<float>(0.68 / std::sqrt(std::max(1e-9, energy)));
-        for (int n = 0; n < kIrLength; ++n) {
-            irL[n] *= norm;
-            irR[n] *= norm;
-        }
-
-        // 5. Pre-transform all IR partitions into frequency domain
-        std::array<Complex, kFftSize> tmp{};
-        for (int p = 0; p < kNumPartitions; ++p) {
-            tmp.fill(Complex(0.0f, 0.0f));
-            for (int i = 0; i < kBlockSize; ++i) tmp[i] = Complex(irL[p * kBlockSize + i], 0.0f);
-            fftInPlace(tmp, false);
-            for (int k = 0; k < kNumBins; ++k) irSpecL[p][k] = tmp[k];
-
-            tmp.fill(Complex(0.0f, 0.0f));
-            for (int i = 0; i < kBlockSize; ++i) tmp[i] = Complex(irR[p * kBlockSize + i], 0.0f);
-            fftInPlace(tmp, false);
-            for (int k = 0; k < kNumBins; ++k) irSpecR[p][k] = tmp[k];
-        }
-    }
-
-    void processPartitionBlock() {
-        fftBuf.fill(Complex(0.0f, 0.0f));
-        for (int i = 0; i < kBlockSize; ++i) fftBuf[i] = Complex(inBufL[i], 0.0f);
-        fftInPlace(fftBuf, false);
-        for (int k = 0; k < kNumBins; ++k) fdlL[fdlHead][k] = fftBuf[k];
-
-        fftBuf.fill(Complex(0.0f, 0.0f));
-        for (int i = 0; i < kBlockSize; ++i) fftBuf[i] = Complex(inBufR[i], 0.0f);
-        fftInPlace(fftBuf, false);
-        for (int k = 0; k < kNumBins; ++k) fdlR[fdlHead][k] = fftBuf[k];
-
-        accBuf.fill(Complex(0.0f, 0.0f));
-        for (int p = 0; p < kNumPartitions; ++p) {
-            const int idx = (fdlHead - p + kNumPartitions) & (kNumPartitions - 1);
-            const auto& X = fdlL[idx];
-            const auto& H = irSpecL[p];
-            for (int k = 0; k < kNumBins; ++k) accBuf[k] += X[k] * H[k];
-        }
-        for (int k = 1; k < kBlockSize; ++k) accBuf[kFftSize - k] = std::conj(accBuf[k]);
-        fftInPlace(accBuf, true);
-        for (int i = 0; i < kBlockSize; ++i) {
-            outRingL[i] = accBuf[i].real() + overlapL[i];
-            overlapL[i] = accBuf[i + kBlockSize].real();
-        }
-
-        accBuf.fill(Complex(0.0f, 0.0f));
-        for (int p = 0; p < kNumPartitions; ++p) {
-            const int idx = (fdlHead - p + kNumPartitions) & (kNumPartitions - 1);
-            const auto& X = fdlR[idx];
-            const auto& H = irSpecR[p];
-            for (int k = 0; k < kNumBins; ++k) accBuf[k] += X[k] * H[k];
-        }
-        for (int k = 1; k < kBlockSize; ++k) accBuf[kFftSize - k] = std::conj(accBuf[k]);
-        fftInPlace(accBuf, true);
-        for (int i = 0; i < kBlockSize; ++i) {
-            outRingR[i] = accBuf[i].real() + overlapR[i];
-            overlapR[i] = accBuf[i + kBlockSize].real();
-        }
-
-        fdlHead = (fdlHead + 1) & (kNumPartitions - 1);
     }
 
     double sampleRate = 48000.0;
-    int inPos = 0;
-    int fdlHead = 0;
-
-    std::array<float, kBlockSize> inBufL{};
-    std::array<float, kBlockSize> inBufR{};
-    std::array<float, kBlockSize> overlapL{};
-    std::array<float, kBlockSize> overlapR{};
-    std::array<float, kBlockSize> outRingL{};
-    std::array<float, kBlockSize> outRingR{};
-
-    std::array<std::array<Complex, kNumBins>, kNumPartitions> irSpecL{};
-    std::array<std::array<Complex, kNumBins>, kNumPartitions> irSpecR{};
-    std::array<std::array<Complex, kNumBins>, kNumPartitions> fdlL{};
-    std::array<std::array<Complex, kNumBins>, kNumPartitions> fdlR{};
-
-    std::array<Complex, kFftSize> fftBuf{};
-    std::array<Complex, kFftSize> accBuf{};
+    std::vector<Mode> modes;
+    int parts = 0, pos = 0, head = 0;
+    std::array<Cf, kBlock> twiddle{};
+    std::array<float, kBlock> inBuf[2]{}, prevIn[2]{}, outBuf[2]{};
+    std::vector<F4> irSpec[2][2], hist[2];
 };
 
 } // namespace aether

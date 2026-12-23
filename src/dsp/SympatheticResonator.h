@@ -1,121 +1,98 @@
 #pragma once
 
-#include "PianoParams.h"
-#include "PianoVoice.h"
-#include <algorithm>
-#include <array>
-#include <cmath>
+#include "PianoPhysics.h"
+#include "Simd.h"
 
 namespace aether {
 
-// Modal Sympathetic Resonance Harp (36 tuned 2-pole resonant modes across C2..B4):
-// Zero delay-line twang — pure harmonic acoustic bloom when sustain pedal is pressed or keys are silently held!
+// Every undamped string that was NOT struck, driven by the bridge: 88 keys x up to 8 partials.
 class SympatheticResonator {
 public:
-    static constexpr int kStartNote = 36;  // C2
-    static constexpr int kNumStrings = 36; // C2..B4
+    static constexpr int kKeys = 88, kPartials = 8;
 
-    void prepare(double sr, float stretchTuning) {
+    void prepare(double sr, const PianoParams& p) {
         sampleRate = std::max(22050.0, sr);
-        reconfigure(stretchTuning);
+        reconfigure(p);
         reset();
     }
 
     void reset() {
-        for (auto& m : modes) {
-            m.y1 = m.y2 = 0.0f;
-        }
-        damperState.fill(1.0f);
-        keyHeldFlags.fill(false);
-        hpX1 = hpY1 = 0.0f;
+        re.fill(0.0f); im.fill(0.0f);
+        held.fill(false); open.fill(0.0f); ringing.fill(false);
     }
 
-    void reconfigure(float stretchTuning) {
-        for (int i = 0; i < kNumStrings; ++i) {
-            const int note = kStartNote + i;
-            const double cents = PianoVoice::computeRailsbackCents(note, stretchTuning);
-            const double freq = 440.0 * std::pow(2.0, (static_cast<double>(note - 69) + cents / 100.0) / 12.0);
-            const double w = kTwoPi * freq / sampleRate;
-            const float norm = static_cast<float>(i) / static_cast<float>(kNumStrings - 1);
-
-            // Free-ringing T60 ~ 5.5s (bass) .. 2.5s (mid)
-            const double t60Free = 5.5 - 3.0 * norm;
-            const double rFree = std::pow(10.0, -3.0 / (t60Free * sampleRate));
-            const double rDamp = std::pow(10.0, -3.0 / (0.09 * sampleRate));
-
-            modes[i].cosW = static_cast<float>(std::cos(w));
-            modes[i].sinW = static_cast<float>(std::sin(w));
-            modes[i].rFree = static_cast<float>(rFree);
-            modes[i].rDamp = static_cast<float>(rDamp);
-            modes[i].rCur = modes[i].rDamp;
-            modes[i].normGain = static_cast<float>((1.0 - rFree) * std::sin(w));
-        }
-    }
-
-    void setKeyHeld(int midiNote, bool held) {
-        const int idx = midiNote - kStartNote;
-        if (idx >= 0 && idx < kNumStrings) keyHeldFlags[idx] = held;
-    }
-
-    inline void processSample(float bridgeInput, float sustainPedal, float amount,
-                              float& outL, float& outR) {
-        if (amount <= 0.001f) return;
-
-        // Clean high-pass so sub-bass doesn't muddy the sympathetic harp
-        const float hp = 0.992f * (bridgeInput - hpX1 + hpY1);
-        hpX1 = bridgeInput;
-        hpY1 = hp;
-        const float drive = hp * 0.28f;
-
-        const float smoothRate = 1.0f / static_cast<float>(0.035 * sampleRate);
-        float sumL = 0.0f;
-        float sumR = 0.0f;
-
-        for (int i = 0; i < kNumStrings; ++i) {
-            float targetDamper = 1.0f;
-            if (keyHeldFlags[i]) {
-                targetDamper = 0.0f;
-            } else if (sustainPedal > 0.10f) {
-                targetDamper = 1.0f - std::clamp((sustainPedal - 0.10f) / 0.60f, 0.0f, 1.0f);
+    void reconfigure(const PianoParams& p) {
+        for (int key = 0; key < kKeys; ++key) {
+            const int note = key + 21;
+            const KeyPhysics k = makeKeyPhysics(note, p);
+            bridgePosition(note, gainA[key], gainB[key]);
+            for (int n = 1; n <= kPartials; ++n) {
+                const int j = key * kPartials + n - 1;
+                const double f = partialFreq(k, n);
+                if (f > std::min(6000.0, 0.45 * sampleRate)) { rotC[j] = rotS[j] = drive[j] = 0.0f; continue; }
+                const double khz = f * 0.001, g = k.gamma * boardMobility(f);
+                const double loss = k.lossBase + k.lossHf * khz * std::sqrt(khz) + g * k.numStrings;
+                const double r = std::exp(-loss / sampleRate), w = kTwoPi * f / sampleRate;
+                rotC[j] = static_cast<float>(r * std::cos(w));
+                rotS[j] = static_cast<float>(r * std::sin(w));
+                drive[j] = static_cast<float>(g * k.numStrings / sampleRate);
             }
-
-            if (std::abs(targetDamper - damperState[i]) > 1e-3f) {
-                damperState[i] += (targetDamper > damperState[i]) ? smoothRate : -smoothRate;
-                damperState[i] = std::clamp(damperState[i], 0.0f, 1.0f);
-                modes[i].rCur = modes[i].rFree + (modes[i].rDamp - modes[i].rFree) * damperState[i];
-            }
-
-            auto& m = modes[i];
-            const float openFactor = 1.0f - damperState[i];
-            const float y = drive * openFactor * m.normGain
-                          + (2.0f * m.rCur * m.cosW) * m.y1
-                          - (m.rCur * m.rCur) * m.y2;
-            m.y2 = m.y1;
-            m.y1 = (std::abs(y) < 1e-22f) ? 0.0f : y;
-
-            const float pan = static_cast<float>(i) / static_cast<float>(kNumStrings - 1);
-            sumL += m.y1 * (1.0f - 0.55f * pan);
-            sumR += m.y1 * (0.45f + 0.55f * pan);
+            dampRate[key] = static_cast<float>((11.0 + 45.0 * std::pow(key / 87.0, 1.3)) / sampleRate);
         }
+    }
 
-        const float gain = amount * 0.24f;
-        outL += sumL * gain;
-        outR += sumR * gain;
+    void setKeyHeld(int note, bool h) { if (note >= 21 && note <= 108) held[note - 21] = h; }
+
+    // in: total bridge force of the struck strings. sounding[key]: that key already has its own voice.
+    void process(const float* in, float* busA, float* busB, int n, float pedal, float amount,
+                 const std::array<bool, 88>& sounding) {
+        const float pedalOpen = std::clamp((pedal - 0.12f) / 0.53f, 0.0f, 1.0f);
+        const float step = static_cast<float>(n / (0.030 * sampleRate));
+        const float scale = 1.6f * amount;
+        for (int key = 0; key < kKeys; ++key) {
+            const float target = (held[key] || key + 21 >= 90) ? 1.0f : pedalOpen;
+            open[key] += std::clamp(target - open[key], -step, step);
+            const bool driven = open[key] > 0.0f && !sounding[key] && amount > 0.001f;
+            if (!driven && !ringing[key]) continue;
+
+            const float shut = 1.0f - open[key];
+            const F4 dampMul(1.0f - shut * shut * std::min(0.5f, dampRate[key]));
+            const F4 gain(driven ? open[key] : 0.0f);
+            F4 acc[kChunk];
+            float energy = 0.0f;
+            for (int j = key * kPartials; j < (key + 1) * kPartials; j += 4) {
+                F4 r = F4::load(&re[j]), i = F4::load(&im[j]);
+                const F4 c = F4::load(&rotC[j]) * dampMul, s = F4::load(&rotS[j]) * dampMul;
+                const F4 d = F4::load(&drive[j]) * gain;
+                for (int t = 0; t < n; ++t) {
+                    // i carries the in-phase drive, so i is the string's force on the bridge
+                    const F4 b = i - d * F4(in[t]);
+                    const F4 nr = r * c - b * s;
+                    i = r * s + b * c;
+                    r = nr;
+                    acc[t] = acc[t] + i;
+                }
+                r.store(&re[j]); i.store(&im[j]);
+                energy += (r * r + i * i).sum();
+            }
+            ringing[key] = energy > 1.0e-13f;
+            if (!ringing[key]) for (int j = key * kPartials; j < (key + 1) * kPartials; ++j) re[j] = im[j] = 0.0f;
+            const float a = gainA[key] * scale, b = gainB[key] * scale;
+            for (int t = 0; t < n; ++t) {
+                const float y = acc[t].sum();
+                busA[t] += y * a;
+                busB[t] += y * b;
+            }
+        }
     }
 
 private:
-    struct SympMode {
-        float cosW = 1.0f, sinW = 0.0f;
-        float rFree = 0.9998f, rDamp = 0.998f, rCur = 0.998f;
-        float normGain = 0.0002f;
-        float y1 = 0.0f, y2 = 0.0f;
-    };
-
+    using Arr = std::array<float, kKeys * kPartials>;
+    alignas(16) Arr re{}; alignas(16) Arr im{};
+    alignas(16) Arr rotC{}; alignas(16) Arr rotS{}; alignas(16) Arr drive{};
+    std::array<float, kKeys> gainA{}, gainB{}, dampRate{}, open{};
+    std::array<bool, kKeys> held{}, ringing{};
     double sampleRate = 48000.0;
-    std::array<SympMode, kNumStrings> modes{};
-    std::array<float, kNumStrings> damperState{};
-    std::array<bool, kNumStrings> keyHeldFlags{};
-    float hpX1 = 0.0f, hpY1 = 0.0f;
 };
 
 } // namespace aether

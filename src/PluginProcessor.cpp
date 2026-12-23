@@ -65,6 +65,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout AetherGrandAudioProcessor::c
 void AetherGrandAudioProcessor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/) {
     syncParamsToEngine();
     engine.prepare(sampleRate);
+    setLatencySamples(aether::PianoEngine::getLatencySamples());
     keyboardState.reset();
 }
 

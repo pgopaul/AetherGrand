@@ -35,8 +35,8 @@ struct PianoPreset {
     PianoParams params;
 };
 
-inline const std::array<PianoPreset, 6>& getFactoryPresets() {
-    static const std::array<PianoPreset, 6> presets = {{
+inline const std::array<PianoPreset, 7>& getFactoryPresets() {
+    static const std::array<PianoPreset, 7> presets = {{
         {
             "Concert Grand D",
             "Balanced 9-foot concert grand with warm singing sustain",
@@ -66,6 +66,11 @@ inline const std::array<PianoPreset, 6>& getFactoryPresets() {
             "Cathedral Resonance",
             "Deep sympathetic bloom and expansive hall acoustics",
             { 0.48f, 0.42f, 0.34f, 0.72f, 0.90f, 0.64f, 0.88f, 0.82f, 0.74f, 0.24f, 0.88f, 0.52f, 0.88f, 0.76f }
+        },
+        {
+            "Chopin Recital",
+            "Dark, singing grand heard from the hall, matched to a real recital recording",
+            { 0.42f, 0.50f, 0.36f, 0.68f, 0.18f, 0.58f, 0.50f, 0.62f, 0.76f, 0.24f, 0.75f, 0.16f, 0.55f, 1.25f }
         }
     }};
     return presets;

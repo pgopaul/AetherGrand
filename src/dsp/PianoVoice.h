@@ -1,430 +1,383 @@
 #pragma once
 
-#include "PianoParams.h"
-#include <algorithm>
-#include <array>
-#include <cmath>
-#include <cstdint>
+#include "PianoPhysics.h"
+#include "Simd.h"
+#include <complex>
 
 namespace aether {
 
-constexpr double kPi = 3.14159265358979323846;
-constexpr double kTwoPi = 6.28318530717958647692;
-
-// Physically Modeled Acoustic Grand Piano Voice (3-String Coupled Modal + Acoustic Hammer Impact):
-// - Up to 32 steel-string partials with exact Steinway D inharmonicity: f_n = n * f0 * sqrt((1 + B*n^2)/(1 + B))
-// - TRUE 3-mode per-partial physics (fast bright prompt attack + 2 detuned beating singing strings ->
-//   non-monotonic organic acoustic swells & dips, eliminating static DX7/EP sustain!)
-// - Real acoustic piano percussive envelope: bold bright upper-partial hammer strike dropping rapidly (~12-16 dB
-//   in 0.25-0.45s) into warm wooden singing resonance!
-// - Authentic physical acoustic hammer-felt-on-string impact pulse (fed directly into the 220-mode 2D Spruce
-//   Soundboard Convolver -> genuine hollow wooden grand-piano knock!)
+// One key: a felt hammer striking 1-3 stiff strings that share a bridge.
+//
+// The spectrum is never prescribed. A nonlinear felt hammer is integrated against the string modes,
+// so brightness, attack shape, the strike-point notch and contact time all follow from hammer speed.
+// For every partial the unison strings are solved as one bridge-coupled system (Weinreich 1977),
+// which yields the piano's fast "prompt" decay turning into a slow, gently beating aftersound.
+// Output is the force on the bridge; it only becomes sound by going through the soundboard.
 class PianoVoice {
 public:
-    static constexpr int kMaxPartials = 32;
+    static constexpr int kMaxPartials = 100;
+    static constexpr double kFeltRoughness = 0.15;
+    static constexpr int kMaxModes = 304; // 3 per partial, multiple of 4
 
     bool isActive() const { return active; }
     int getMidiNote() const { return midiNote; }
-    uint64_t getNoteAge() const { return ageSamples; }
     bool isKeyHeld() const { return keyHeld; }
-    bool isSustained() const { return sustained; }
-    float getCurrentEnvelope() const { return envFollower; }
+    float getCurrentEnvelope() const { return level; }
 
     void prepare(double sr) {
         sampleRate = std::max(22050.0, sr);
+        subSteps = std::max(1, static_cast<int>(std::ceil(190000.0 / sampleRate)));
         reset();
     }
 
     void reset() {
-        active = false;
-        keyHeld = false;
-        sustained = false;
-        sostenutoHeld = false;
+        active = keyHeld = sostenutoHeld = hammerOn = false;
         midiNote = -1;
-        numPartials = 0;
-        ageSamples = 0;
-        silentSamples = 0;
-        envFollower = 0.0f;
-        damperPos = 0.0f;
-        targetDamperPos = 0.0f;
-        impactSamplesLeft = 0;
-        impLp1 = impLp2 = 0.0f;
-        impHpX1 = impHpY1 = 0.0f;
+        level = damperPos = damperTarget = 0.0f;
+        clearState();
     }
 
-    // Railsback concert grand stretch tuning (cents relative to 12-TET A4=440 Hz)
-    static double computeRailsbackCents(int note, float stretchAmount) {
-        const double x = (static_cast<double>(note) - 60.0) / 48.0;
-        double cents = 0.0;
-        if (x < 0.0) cents = -20.0 * std::pow(-x, 2.3);
-        else cents = 30.0 * std::pow(x, 2.5);
-        return cents * static_cast<double>(stretchAmount);
-    }
-
-    // Empirical Steinway Model D steel-string inharmonicity coefficient B(midi)
-    static double computeSteinwayB(int note, float inharmonicityParam) {
-        const double scale = 0.02 + 1.96 * static_cast<double>(inharmonicityParam);
-        double baseB = 0.0;
-        if (note < 40) {
-            baseB = 0.00012 + 0.00032 * std::pow((40.0 - note) / 19.0, 2.1);
-        } else {
-            baseB = 0.00012 * std::pow(2.0, (note - 40.0) / 9.0);
-        }
-        return std::clamp(baseB * scale, 0.0, 0.020);
-    }
-
-    void noteOn(int note, float velocity, float unaCordaAmount,
-                const PianoParams& params, uint32_t rngSeed) {
-        midiNote = std::clamp(note, 21, 108);
-        active = true;
-        keyHeld = true;
-        sustained = false;
+    void noteOn(int note, float velocity, float unaCorda, const PianoParams& params, float voicing,
+                const std::array<float, kMaxPartials>& colour) {
+        note = std::clamp(note, 21, 108);
+        const bool restrike = active && note == midiNote;
+        if (!restrike) clearState();
+        midiNote = note;
+        active = keyHeld = true;
         sostenutoHeld = false;
-        ageSamples = 0;
-        silentSamples = 0;
-        damperPos = 0.0f;
-        targetDamperPos = 0.0f;
-        rngState = rngSeed ^ (static_cast<uint32_t>(midiNote) * 2654435761u);
+        hasDamper = note < 90;
+        damperPos = damperTarget = 0.0f;
+        quietChunks = 0;
 
-        const float vRaw = std::clamp(velocity, 0.02f, 1.0f);
-        const float velExp = 0.80f + 1.05f * params.dynamicRange;
-        const float dynVel = std::pow(vRaw, velExp);
-        unaCorda = std::clamp(unaCordaAmount, 0.0f, 1.0f);
-        hasDamper = (midiNote < 90);
+        const KeyPhysics k = makeKeyPhysics(note, params);
+        buildModes(k, params, std::clamp(unaCorda, 0.0f, 1.0f), colour);
 
-        const float normKey = static_cast<float>(midiNote - 21) / 87.0f;
-        basePan = (normKey * 2.0f - 1.0f) * 0.72f;
+        // MIDI velocity -> hammer speed, exponential like a real action (about 0.15 .. 5 m/s)
+        const double vel = std::clamp(static_cast<double>(velocity), 0.01, 1.0);
+        const double range = std::pow(10.0, 0.55 + 1.35 * params.dynamicRange);
+        hammerVel = 5.0 * std::pow(range, vel - 1.0);
+        feltNoise = kFeltRoughness * std::min(1.0, hammerVel * hammerVel / 4.4); // a gentle touch is smooth
+        hammerMass = k.hammerMass;
+        feltK = k.feltK * (1.0 - 0.45 * unaCorda);
+        feltP = k.feltP;
+        hammerPos = stringAtHammer();
+        prevCompression = 0.0;
+        rng = feltRng = 0x1234567u + static_cast<uint32_t>(note) * 7919u;
+        hammerOn = true;
+        hammerSteps = 0;
+        maxHammerSteps = static_cast<int>(0.025 * sampleRate * subSteps);
 
-        const double railsbackCents = computeRailsbackCents(midiNote, params.stretchTuning);
-        const double f0 = 440.0 * std::pow(2.0, (static_cast<double>(midiNote - 69) + railsbackCents / 100.0) / 12.0);
-        const double B = computeSteinwayB(midiNote, params.inharmonicity);
-        const double effHard = std::clamp(static_cast<double>(params.hammerHardness) * (1.0 - 0.35 * unaCorda), 0.02, 1.0);
+        bridgePosition(note, gainA, gainB);
+        outScale = static_cast<float>(k.numStrings) * voicing;
 
-        // Strike ratio beta (~1/7.6) with realistic felt contact width
-        const double beta = 1.0 / (7.5 + 1.1 * normKey + 0.4 * unaCorda);
-        const double feltBlur = 0.18 + 0.12 * (1.0 - effHard);
+        // Longitudinal string motion ("phantom partials"): tension follows the square of the slope.
+        phantomGain = note < 72 ? static_cast<float>(0.5 * 1.6e5 / (k.tension * k.tension) * 0.012) : 0.0f;
+        const double fl = std::min(2400.0 / k.length, sampleRate * 0.4);
+        longRes[0].set(fl, 45.0, sampleRate);
+        longRes[1].set(std::min(2.03 * fl, sampleRate * 0.42), 60.0, sampleRate);
+        phantomHp = static_cast<float>(std::exp(-kTwoPi * std::min(6.0 * k.f0, 1500.0) / sampleRate));
 
-        // Concert grand T60 sustain curves:
-        // MUCH faster initial prompt decay (~0.20..1.6s) -> authentic PERCUSSIVE acoustic piano attack!
-        // Followed by long, gently beating 3-string singing aftersound (~1.5..24s)!
-        const double decayMult = 0.55 + 0.95 * static_cast<double>(params.decayScale);
-        const double t60Slow0 = std::clamp(20.0 * std::pow(0.08, std::pow(static_cast<double>(normKey), 1.06)) * decayMult,
-                                           1.4, 32.0);
-        const double t60Prompt0 = std::clamp(t60Slow0 * (0.11 + 0.06 * normKey), 0.18, 2.2);
-
-        // 3-string unison detuning (gives rich, organic, non-periodic acoustic grand piano chorus & beating!)
-        const double detuneBaseCents = 0.55 + 2.5 * params.unisonDetune + 5.5 * params.unisonDetune * params.unisonDetune;
-
-        // Sharp percussive piano onset (0.30ms ff .. 1.4ms pp) — NO slow organ/EP fade-in!
-        const double attackSec = std::clamp((0.00085 - 0.00035 * normKey) * (1.35 - 0.70 * vRaw) * (1.25 - 0.50 * effHard),
-                                            0.00025, 0.0016);
-        attackAlpha = static_cast<float>(1.0 - std::exp(-1.0 / (attackSec * sampleRate)));
-        attackEnv = 0.0f;
-
-        // Velocity & Hammer Hardness brightness spectrum:
-        // Real Steinway C4 struck mf/ff has STRONG partials up to ~3-6 kHz on attack!
-        const double nyqLimit = sampleRate * 0.44;
-        const double baseBright = 520.0 + f0 * (3.2 + 4.5 * effHard);
-        const double velBright = (2800.0 + 13500.0 * effHard) * std::pow(static_cast<double>(vRaw), 1.25)
-                               * (1.15 - 0.25 * normKey);
-        const double hammerCutoffHz = std::clamp(baseBright + velBright, 420.0, 15500.0);
-
-        const int maxN = (midiNote < 42) ? 32 : (midiNote < 58 ? 24 : (midiNote < 76 ? 16 : 10));
-        const double bassFactor = std::clamp((54.0 - static_cast<double>(midiNote)) / 33.0, 0.0, 1.0);
-
-        numPartials = 0;
-        double sumPower = 0.0;
-
-        for (int n = 1; n <= maxN; ++n) {
-            const double stretch = std::sqrt((1.0 + B * n * n) / (1.0 + B));
-            const double fn = n * f0 * stretch;
-            if (fn >= nyqLimit) break;
-
-            // 1. Strike-point modulation (notches harsh 7th/8th partial)
-            const double sBeta = std::abs(std::sin(static_cast<double>(n) * kPi * beta));
-            const double strikeGain = std::sqrt(sBeta * sBeta + feltBlur * feltBlur);
-
-            // 2. Real acoustic grand piano harmonic balance (NOT H1-dominated electric piano!):
-            // Boosts H2, H3, H4, H5 warmly relative to H1 in bass & midrange!
-            const double slopeExp = (0.38 - 0.16 * bassFactor)
-                                  + 0.32 * (1.0 - effHard)
-                                  + 0.24 * (1.0 - vRaw);
-            const double stringSlope = 1.0 / std::pow(static_cast<double>(n), std::max(0.16, slopeExp));
-
-            // Felt hammer rolloff (gentler in mid/high on attack, much steeper in bass above H8 to avoid FM buzz!)
-            const double ratio = fn / hammerCutoffHz;
-            const double feltRoll = 1.0 / std::pow(1.0 + ratio * ratio, 0.85 + 0.45 * (1.0 - effHard));
-            // Extra gentle rolloff on very high bass partials (n > 10) so bass stays woody-warm, not FM-buzzy
-            const double bassTame = (bassFactor > 0.05 && n > 9)
-                ? (1.0 / (1.0 + 0.14 * bassFactor * (n - 9) * (n - 9)))
-                : 1.0;
-
-            // Spruce soundboard radiation efficiency (bass H1 weak below ~150 Hz; strong wooden mid-body)
-            const double sbRad = (fn / std::sqrt(fn * fn + 150.0 * 150.0));
-
-            // Real soundboard bridge impedance irregularity (+/- 28% per partial — essential for acoustic organicness!)
-            const double modalVar = 0.74 + 0.52 * nextRand01();
-
-            double amp = strikeGain * stringSlope * feltRoll * bassTame * sbRad * modalVar;
-            if (amp < 0.0022 && n > 5) continue;
-
-            // 3. Rapid acoustic piano upper-harmonic decay (bright crisp strike -> warm woody hum!)
-            const double excessKhz = std::max(0.0, (fn - f0) * 0.001);
-            const double hfDecay = 1.0 + 0.36 * (n - 1) + 0.70 * excessKhz * excessKhz;
-
-            const double t60SlowN   = std::clamp(t60Slow0 / std::pow(hfDecay, 0.88), 0.09, 32.0);
-            const double t60PromptN = std::clamp(t60Prompt0 / std::pow(hfDecay, 0.96), 0.032, 2.2);
-
-            const double rPrompt = std::pow(10.0, -3.0 / (t60PromptN * sampleRate));
-            const double rSlow1  = std::pow(10.0, -3.0 / (t60SlowN * sampleRate));
-            const double rSlow2  = std::pow(10.0, -3.0 / (t60SlowN * (0.78 + 0.35 * nextRand01()) * sampleRate));
-
-            // Crisp felt damper release
-            const double damperSec = std::clamp((0.11 - 0.055 * normKey) / (1.0 + 0.25 * (n - 1)), 0.018, 0.14);
-            const double rDamp = std::pow(10.0, -3.0 / (damperSec * sampleRate));
-
-            // 3-string trichord detuning (Mode A = prompt center, Mode B = +detune, Mode C = -0.78*detune)
-            const double detB = detuneBaseCents * (0.70 + 0.50 * nextRand01());
-            const double detC = -detuneBaseCents * (0.55 + 0.45 * nextRand01());
-
-            const double wA = kTwoPi * fn / sampleRate;
-            const double wB = kTwoPi * (fn * std::pow(2.0, detB / 1200.0)) / sampleRate;
-            const double wC = kTwoPi * (fn * std::pow(2.0, detC / 1200.0)) / sampleRate;
-
-            // Partially coherent hammer onset phase (partials 1..6 loosely aligned for solid acoustic punch,
-            // upper partials dispersed across soundboard so there's zero harpsichord sawtooth buzz!)
-            const double phaseSpread = std::clamp((n - 1) / 5.0, 0.0, 1.0);
-            const double basePhase = (nextRand01() - 0.5) * kTwoPi * (0.28 + 0.72 * phaseSpread);
-            const double skewB = (nextRand01() - 0.5) * 0.45;
-            const double skewC = (nextRand01() - 0.5) * 0.55;
-
-            // Strong prompt share (especially on upper partials!) -> unmistakable percussive acoustic piano drop!
-            const double hiShare = std::clamp((n - 1) / 5.0, 0.0, 1.0);
-            const double aPrompt = amp * (0.78 + 0.42 * hiShare) * (1.0 - 0.30 * unaCorda);
-            const double aSlowB  = amp * (0.24 - 0.10 * hiShare) * (1.0 + 0.15 * unaCorda);
-            const double aSlowC  = amp * (0.20 - 0.09 * hiShare) * (1.0 + 0.15 * unaCorda);
-
-            auto& p = partials[numPartials++];
-            p.reA = static_cast<float>(aPrompt * std::cos(basePhase));
-            p.imA = static_cast<float>(aPrompt * std::sin(basePhase));
-            p.cosA = static_cast<float>(std::cos(wA));
-            p.sinA = static_cast<float>(std::sin(wA));
-            p.rA = p.baseRA = static_cast<float>(rPrompt);
-
-            p.reB = static_cast<float>(aSlowB * std::cos(basePhase + skewB));
-            p.imB = static_cast<float>(aSlowB * std::sin(basePhase + skewB));
-            p.cosB = static_cast<float>(std::cos(wB));
-            p.sinB = static_cast<float>(std::sin(wB));
-            p.rB = p.baseRB = static_cast<float>(rSlow1);
-
-            p.reC = static_cast<float>(aSlowC * std::cos(basePhase + skewC));
-            p.imC = static_cast<float>(aSlowC * std::sin(basePhase + skewC));
-            p.cosC = static_cast<float>(std::cos(wC));
-            p.sinC = static_cast<float>(std::sin(wC));
-            p.rC = p.baseRC = static_cast<float>(rSlow2);
-
-            p.panBias = nextRandBipolar() * 0.15f;
-            p.dampR = static_cast<float>(rDamp);
-            sumPower += (aPrompt + aSlowB + aSlowC) * (aPrompt + aSlowB + aSlowC);
-        }
-
-        // Normalize loudness cleanly across all 88 keys (tame bass slightly so chords never clip!)
-        const double rmsNorm = 1.0 / std::sqrt(std::max(1e-6, sumPower));
-        const float registerLoudness = 0.64f + 0.30f * std::pow(normKey, 0.65f);
-        const float voiceGain = static_cast<float>(rmsNorm) * dynVel * registerLoudness
-                              * (1.0f - 0.24f * unaCorda) * 0.58f;
-
-        for (int i = 0; i < numPartials; ++i) {
-            partials[i].reA *= voiceGain; partials[i].imA *= voiceGain;
-            partials[i].reB *= voiceGain; partials[i].imB *= voiceGain;
-            partials[i].reC *= voiceGain; partials[i].imC *= voiceGain;
-        }
-
-        // --- Tight Wooden Hammer-Felt Impact Pulse (feeds 2D Spruce Soundboard Convolver!) ---
-        // Cleanly high-passed above ~190 Hz so it gives crisp woody hammer articulation WITHOUT bass boom!
-        impactSamplesLeft = static_cast<int>((0.010 - 0.003 * normKey) * sampleRate);
-        impactTotalSamples = std::max(1, impactSamplesLeft);
-        impactGain = dynVel * (0.18f + 0.30f * params.mechanicalNoise) * (0.65f + 0.65f * static_cast<float>(effHard));
-        const double impCutHz = std::clamp(850.0 + 4200.0 * effHard * vRaw + 1600.0 * normKey, 650.0, 7200.0);
-        impLpCoeff = static_cast<float>(std::exp(-kTwoPi * impCutHz / sampleRate));
-        impHpCoeff = static_cast<float>(std::exp(-kTwoPi * 195.0 / sampleRate));
-        impLp1 = impLp2 = 0.0f;
-        impHpX1 = impHpY1 = 0.0f;
-
-        envFollower = std::max(envFollower, 0.20f);
+        // Key bottoming and action noise: a short dull thud, also radiated by the soundboard.
+        const double norm = (note - 21) / 87.0;
+        thudEnv = static_cast<float>(params.mechanicalNoise * std::pow(hammerVel, 0.8) * (1.0 - 0.45 * norm) * 1.7);
+        thudDecay = static_cast<float>(std::exp(-1.0 / (0.011 * sampleRate)));
+        thudAttack = 0.0f;
+        thudLpCoeff = static_cast<float>(1.0 - std::exp(-kTwoPi * (260.0 + 420.0 * norm) / sampleRate));
+        level = std::max(level, 0.05f);
     }
 
     void noteOff(bool sustainPedalDown) {
         keyHeld = false;
-        if (sustainPedalDown || sostenutoHeld) {
-            sustained = true;
-        } else {
-            sustained = false;
-            if (hasDamper) targetDamperPos = 1.0f;
-        }
+        if (!sustainPedalDown && !sostenutoHeld && hasDamper) damperTarget = 1.0f;
     }
 
-    void updatePedal(float sustainPedalValue, bool sostenutoActive) {
+    void updatePedal(float pedal, bool sostenutoActive) {
         if (!active) return;
         if (!sostenutoActive) sostenutoHeld = false;
-        if (!hasDamper) {
-            targetDamperPos = 0.0f;
-            return;
-        }
-        if (keyHeld || sostenutoHeld) {
-            targetDamperPos = 0.0f;
-        } else if (sustainPedalValue >= 0.65f) {
-            targetDamperPos = 0.0f;
-            sustained = true;
-        } else if (sustainPedalValue > 0.12f) {
-            const float norm = (sustainPedalValue - 0.12f) / 0.53f;
-            targetDamperPos = 1.0f - norm;
-            sustained = true;
-        } else {
-            targetDamperPos = 1.0f;
-            sustained = false;
-        }
+        damperTarget = (!hasDamper || keyHeld || sostenutoHeld)
+            ? 0.0f : 1.0f - std::clamp((pedal - 0.12f) / 0.53f, 0.0f, 1.0f);
     }
 
-    void captureSostenuto() {
-        if (active && keyHeld) sostenutoHeld = true;
-    }
+    void captureSostenuto() { if (active && keyHeld) sostenutoHeld = true; }
 
-    inline void processSample(float /*sympatheticFeed*/, float stereoWidth,
-                              float& outL, float& outR, float& outBridgeForce) {
+    // Adds n (<= kChunk) samples of bridge force onto the two soundboard inputs.
+    void process(float* busA, float* busB, int n) {
         if (!active) return;
-        ++ageSamples;
+        updateDamper(n);
 
-        // 1. Progressive felt damper engagement
-        if (std::abs(targetDamperPos - damperPos) > 1e-4f) {
-            const float step = (targetDamperPos > damperPos)
-                ? (1.0f / static_cast<float>(0.020 * sampleRate))
-                : (1.0f / static_cast<float>(0.011 * sampleRate));
-            damperPos = (targetDamperPos > damperPos)
-                ? std::min(targetDamperPos, damperPos + step)
-                : std::max(targetDamperPos, damperPos - step);
+        alignas(16) float force[kChunk];
+        int i = 0;
+        for (; i < n && hammerOn; ++i) force[i] = hammerStep();
+        if (i < n) runFree(force + i, n - i);
 
-            for (int i = 0; i < numPartials; ++i) {
-                auto& p = partials[i];
-                p.rA = p.baseRA + (p.dampR - p.baseRA) * damperPos;
-                p.rB = p.baseRB + (p.dampR - p.baseRB) * damperPos;
-                p.rC = p.baseRC + (p.dampR - p.baseRC) * damperPos;
+        float peak = 0.0f;
+        for (int s = 0; s < n; ++s) {
+            const float fb = force[s];
+            float out = fb;
+            if (phantomGain > 0.0f) {
+                const float sq = fb * fb * phantomGain;
+                hpY1 = phantomHp * (hpY1 + sq - hpX1); hpX1 = sq;
+                hpY2 = phantomHp * (hpY2 + hpY1 - hpX2); hpX2 = hpY1;
+                out += hpY2 + 0.8f * longRes[0].process(hpY2) + 0.4f * longRes[1].process(hpY2);
             }
+            if (thudEnv > 1.0e-5f) {
+                rng = rng * 1664525u + 1013904223u;
+                const float white = static_cast<float>(static_cast<int32_t>(rng)) * (1.0f / 2147483648.0f);
+                thudAttack += (1.0f - thudAttack) * 0.02f;
+                thudLp1 += thudLpCoeff * (white * thudEnv * thudAttack - thudLp1);
+                thudLp2 += thudLpCoeff * (thudLp1 - thudLp2);
+                out += 6.0f * thudLp2;
+                thudEnv *= thudDecay;
+            }
+            out *= outScale;
+            peak = std::max(peak, std::abs(out));
+            busA[s] += out * gainA;
+            busB[s] += out * gainB;
         }
+        level = std::max(peak, level * 0.97f);
 
-        // 2. Percussive felt-compression onset
-        attackEnv += (1.0f - attackEnv) * attackAlpha;
-
-        // 3. 3-Mode Coupled Trichord Modal Bank (prompt strike + 2 organic beating aftersound strings)
-        float modalMid = 0.0f;
-        float modalSide = 0.0f;
-        for (int i = 0; i < numPartials; ++i) {
-            auto& p = partials[i];
-
-            const float nReA = (p.reA * p.cosA - p.imA * p.sinA) * p.rA;
-            const float nImA = (p.reA * p.sinA + p.imA * p.cosA) * p.rA;
-            p.reA = nReA; p.imA = nImA;
-
-            const float nReB = (p.reB * p.cosB - p.imB * p.sinB) * p.rB;
-            const float nImB = (p.reB * p.sinB + p.imB * p.cosB) * p.rB;
-            p.reB = nReB; p.imB = nImB;
-
-            const float nReC = (p.reC * p.cosC - p.imC * p.sinC) * p.rC;
-            const float nImC = (p.reC * p.sinC + p.imC * p.cosC) * p.rC;
-            p.reC = nReC; p.imC = nImC;
-
-            const float modeVal = nReA + nReB + nReC;
-            modalMid += modeVal;
-            modalSide += modeVal * p.panBias;
-        }
-
-        const float stringSignal = modalMid * attackEnv;
-        const float sideSpread = modalSide * attackEnv * stereoWidth;
-
-        // 4. Physical felt-hammer impact pulse (excites the 2D Spruce Soundboard Convolver!)
-        float impactSignal = 0.0f;
-        if (impactSamplesLeft > 0) {
-            const float u = 1.0f - (static_cast<float>(impactSamplesLeft) / static_cast<float>(impactTotalSamples));
-            // Short asymmetrical felt-compression shockwave + felt micro-grain
-            const float pulse = std::sin(u * static_cast<float>(kPi)) * std::exp(-u * 6.5f);
-            const float rawImp = (pulse * 0.55f + nextRandBipolar() * pulse * 0.95f) * impactGain;
-            // Band-shape so it sounds like dense compressed wool felt hitting wood/steel (195 Hz .. impCutHz)
-            impLp1 = (1.0f - impLpCoeff) * rawImp + impLpCoeff * impLp1;
-            impLp2 = (1.0f - impLpCoeff) * impLp1 + impLpCoeff * impLp2;
-            const float hpOut = impHpCoeff * (impHpY1 + impLp2 - impHpX1);
-            impHpX1 = impLp2;
-            impHpY1 = hpOut;
-            impactSignal = hpOut;
-            --impactSamplesLeft;
-        }
-
-        const float voiceMono = stringSignal + impactSignal;
-
-        // 5. Player-perspective stereo panning + 3D partial spread
-        const float pan = std::clamp(basePan * stereoWidth, -0.92f, 0.92f);
-        const float angle = (pan + 1.0f) * 0.25f * static_cast<float>(kPi);
-        outL += voiceMono * std::cos(angle) + sideSpread;
-        outR += voiceMono * std::sin(angle) - sideSpread;
-        outBridgeForce += stringSignal;
-
-        // 6. Voice hibernation envelope tracker
-        const float absSig = std::abs(voiceMono);
-        envFollower = std::max(absSig, envFollower * 0.9992f);
-        if (ageSamples > 512 && impactSamplesLeft <= 0 && envFollower < 2.0e-5f) {
-            ++silentSamples;
-            if (silentSamples > static_cast<int>(0.08 * sampleRate)) active = false;
-        } else {
-            silentSamples = 0;
+        if (!hammerOn) {
+            retireModes();
+            quietChunks = level < 1.5e-5f ? quietChunks + 1 : 0;
+            if (quietChunks > 30) { active = false; clearState(); }
         }
     }
 
 private:
-    struct PartialMode {
-        float reA = 0.0f, imA = 0.0f, cosA = 1.0f, sinA = 0.0f, rA = 0.999f, baseRA = 0.999f;
-        float reB = 0.0f, imB = 0.0f, cosB = 1.0f, sinB = 0.0f, rB = 0.999f, baseRB = 0.999f;
-        float reC = 0.0f, imC = 0.0f, cosC = 1.0f, sinC = 0.0f, rC = 0.999f, baseRC = 0.999f;
-        float dampR = 0.99f;
-        float panBias = 0.0f;
+    struct Resonator {
+        float a1 = 0, a2 = 0, g = 0, y1 = 0, y2 = 0;
+        void set(double hz, double q, double sr) {
+            const double w = kTwoPi * hz / sr, r = std::exp(-0.5 * w / q);
+            a1 = static_cast<float>(2.0 * r * std::cos(w)); a2 = static_cast<float>(-r * r);
+            g = static_cast<float>((1.0 - r * r) * std::sin(w) * 2.5);
+        }
+        float process(float x) { const float y = g * x + a1 * y1 + a2 * y2; y2 = y1; y1 = y; return y; }
     };
 
-    inline float nextRand01() {
-        rngState = rngState * 1664525u + 1013904223u;
-        return static_cast<float>(rngState >> 8) * (1.0f / 16777216.0f);
+    void clearState() {
+        re.fill(0.0f); im.fill(0.0f);
+        numModes = 0;
+        hpX1 = hpY1 = hpX2 = hpY2 = thudLp1 = thudLp2 = thudEnv = 0.0f;
+        for (auto& r : longRes) r.y1 = r.y2 = 0.0f;
     }
 
-    inline float nextRandBipolar() { return nextRand01() * 2.0f - 1.0f; }
+    // Free vibration of N strings coupled through the bridge at one partial. Returns the growth
+    // rates mu (relative to the partial's own frequency) and the complex weight of each eigenmode.
+    static void solveUnison(int N, const double* detune, const double* hit, std::complex<double> g,
+                            std::complex<double>* mu, std::complex<double>* weight) {
+        using C = std::complex<double>;
+        C D[3];
+        for (int i = 0; i < N; ++i) D[i] = C(0.0, detune[i]);
+        // dx/dt = (D - g*11^T)x. Characteristic polynomial: prod(D_i - x) - g * sum_i prod_{j!=i}(D_j - x) = 0
+        auto poly = [&](C x) {
+            C all = 1.0, sum = 0.0;
+            for (int i = 0; i < N; ++i) {
+                C pr = 1.0;
+                for (int j = 0; j < N; ++j) if (j != i) pr *= D[j] - x;
+                sum += pr;
+                all *= D[i] - x;
+            }
+            return (all - g * sum) * ((N & 1) ? -1.0 : 1.0);
+        };
+        const double scale = std::abs(g) * N + std::abs(detune[0]) + std::abs(detune[N - 1]) + 1e-3;
+        C seed = 1.0;
+        for (int i = 0; i < N; ++i) { seed *= C(0.4, 0.9); mu[i] = seed * scale; }
+        for (int it = 0; it < 40; ++it) {
+            double move = 0.0;
+            for (int i = 0; i < N; ++i) {
+                C den = 1.0;
+                for (int j = 0; j < N; ++j) if (j != i) den *= mu[i] - mu[j];
+                const C d = poly(mu[i]) / den;
+                mu[i] -= d;
+                move += std::abs(d);
+            }
+            if (move < 1e-9 * scale) break;
+        }
+        for (int m = 0; m < N; ++m) {
+            C sum = 0.0, sumHit = 0.0, sumSq = 0.0;
+            for (int i = 0; i < N; ++i) {
+                const C v = 1.0 / (D[i] - mu[m]);
+                sum += v; sumHit += hit[i] * v; sumSq += v * v;
+            }
+            weight[m] = sum * sumHit / sumSq / static_cast<double>(N);
+        }
+    }
+
+    void buildModes(const KeyPhysics& k, const PianoParams& params, double unaCorda,
+                    const std::array<float, kMaxPartials>& colour) {
+        const int N = k.numStrings;
+        const uint32_t id = static_cast<uint32_t>(midiNote);
+
+        // Tuner's residual error, fixed per string (cents), and slightly uneven hammer contact.
+        const double d = params.unisonDetune;
+        const double spread = 0.12 + 0.9 * d + 11.0 * std::pow(d, 4.0);
+        double cents[3] = { 0.0, 0.0, 0.0 }, hit[3] = { 1.0, 1.0, 1.0 };
+        if (N == 2) { cents[0] = -0.5 * spread; cents[1] = 0.5 * spread; }
+        if (N == 3) { cents[0] = -spread * (0.55 + 0.35 * hash01(id, 1)); cents[1] = spread * 0.3 * hashBipolar(id, 2);
+                      cents[2] = spread * (0.55 + 0.35 * hash01(id, 3)); }
+        for (int i = 0; i < N; ++i) hit[i] = 1.0 + 0.10 * hashBipolar(id, 10 + i);
+        if (N > 1) hit[N - 1] *= 1.0 - 0.92 * unaCorda; // shifted action misses one string
+
+        const double dt = 1.0 / (sampleRate * subSteps);
+        const double fMax = std::min(0.45 * sampleRate, 15000.0);
+        const double damp0 = 11.0 + 45.0 * std::pow((midiNote - 21) / 87.0, 1.3);
+        int m = 0;
+        for (int n = 1; n <= kMaxPartials; ++n) {
+            const double f = partialFreq(k, n);
+            if (f > fMax) break;
+            const double w = kTwoPi * f;
+            const double kn = n * kPi / k.length;
+            const double width = kn * k.feltHalfWidth;
+            // The finite felt patch never sits on an exact node, so the notch is deep but not infinite
+            const double node = std::sin(n * kPi * k.strikePos);
+            const double phi = std::copysign(std::sqrt(node * node + 0.0200), node) * std::exp(-0.25 * width * width);
+            const double khz = f * 0.001;
+            const double internal = k.lossBase + k.lossHf * khz * std::sqrt(khz);
+            const double mob = boardMobility(f);
+            // Resistive plus some reactive load; the sign wanders as board modes are passed.
+            const std::complex<double> g(k.gamma * mob,
+                0.5 * k.gamma * mob * hashBipolar(static_cast<uint32_t>(12.0 * std::log2(f)), 5));
+
+            std::complex<double> mu[3] = {}, c[3] = {};
+            double det[3];
+            for (int i = 0; i < N; ++i) det[i] = w * cents[i] * 5.7762e-4;
+            solveUnison(N, det, hit, g, mu, c);
+            if (N < 3) { // horizontal polarisation: weakly driven, weakly coupled
+                mu[N] = { -0.10 * k.gamma * mob, w * 1.2e-4 * hashBipolar(id, 40) };
+                c[N] = 0.10;
+            }
+            const double kick = dt * 2.0 / k.stringMass * phi;
+            for (int s = 0; s < 3; ++s, ++m) {
+                const std::complex<double> rate = mu[s] + std::complex<double>(-internal, w);
+                const std::complex<double> zs = std::exp(rate * dt), zf = std::exp(rate / sampleRate);
+                subC[m] = static_cast<float>(zs.real()); subS[m] = static_cast<float>(zs.imag());
+                baseC[m] = static_cast<float>(zf.real()); baseS[m] = static_cast<float>(zf.imag());
+                inRe[m] = static_cast<float>(kick * c[s].real());
+                inIm[m] = static_cast<float>(kick * c[s].imag());
+                contact[m] = static_cast<float>(phi / w);
+                bridge[m] = static_cast<float>(k.tension * kn / w * ((n & 1) ? 1.0 : -1.0) * colour[n - 1]);
+                damp[m] = static_cast<float>(damp0 * (1.0 + 0.05 * (n - 1)) / sampleRate);
+            }
+        }
+        for (int j = m; j < kMaxModes; ++j) {
+            re[j] = im[j] = subC[j] = subS[j] = baseC[j] = baseS[j] = 0.0f;
+            inRe[j] = inIm[j] = contact[j] = bridge[j] = damp[j] = 0.0f;
+        }
+        numModes = (m + 3) & ~3;
+        rotC = baseC; rotS = baseS;
+    }
+
+    double stringAtHammer() const {
+        F4 y;
+        for (int j = 0; j < numModes; j += 4) y = y + F4::load(&im[j]) * F4::load(&contact[j]);
+        return y.sum();
+    }
+
+    // One output sample while the felt touches the strings (oversampled hammer/string integration)
+    float hammerStep() {
+        F4 out;
+        const double dt = 1.0 / (sampleRate * subSteps);
+        double ys = stringAtHammer();
+        for (int o = 0; o < subSteps; ++o) {
+            const double x = hammerPos - ys;
+            double F = 0.0;
+            if (x > 0.0) {
+                const double rate = (x - prevCompression) / dt;
+                F = feltK * std::pow(x, feltP) * std::clamp(1.0 + 0.12 * rate, 0.25, 1.8);
+                // Wool is not smooth: fibres catching on the wire add the breathy edge of the attack
+                feltRng = feltRng * 1664525u + 1013904223u;
+                F *= 1.0 + feltNoise * static_cast<double>(static_cast<int32_t>(feltRng)) / 2147483648.0;
+            }
+            prevCompression = std::max(0.0, x);
+            hammerVel -= F / hammerMass * dt;
+            hammerPos += hammerVel * dt;
+
+            const F4 f(static_cast<float>(F));
+            F4 y;
+            out = F4();
+            for (int j = 0; j < numModes; j += 4) {
+                const F4 a = F4::load(&re[j]) + f * F4::load(&inRe[j]);
+                const F4 b = F4::load(&im[j]) + f * F4::load(&inIm[j]);
+                const F4 c = F4::load(&subC[j]), s = F4::load(&subS[j]);
+                const F4 r = a * c - b * s, i = a * s + b * c;
+                r.store(&re[j]); i.store(&im[j]);
+                y = y + i * F4::load(&contact[j]);
+                out = out + i * F4::load(&bridge[j]);
+            }
+            ys = y.sum();
+            ++hammerSteps;
+        }
+        if ((hammerVel < 0.0 && hammerPos < ys - 0.0015) || hammerSteps > maxHammerSteps) hammerOn = false;
+        return out.sum();
+    }
+
+    void runFree(float* out, int n) {
+        F4 acc[kChunk];
+        for (int j = 0; j < numModes; j += 4) {
+            F4 r = F4::load(&re[j]), i = F4::load(&im[j]);
+            const F4 c = F4::load(&rotC[j]), s = F4::load(&rotS[j]), b = F4::load(&bridge[j]);
+            for (int t = 0; t < n; ++t) {
+                const F4 nr = r * c - i * s;
+                i = r * s + i * c;
+                r = nr;
+                acc[t] = acc[t] + i * b;
+            }
+            r.store(&re[j]); i.store(&im[j]);
+        }
+        for (int t = 0; t < n; ++t) out[t] = acc[t].sum();
+    }
+
+    void updateDamper(int n) {
+        if (damperPos == damperTarget) return;
+        const float step = static_cast<float>(n / (0.030 * sampleRate));
+        damperPos = damperTarget > damperPos ? std::min(damperTarget, damperPos + step)
+                                             : std::max(damperTarget, damperPos - 2.0f * step);
+        // Squared: felt only brushing the string (half pedal) damps far less than full contact
+        const float amount = damperPos * damperPos;
+        for (int j = 0; j < numModes; ++j) {
+            const float g = 1.0f - amount * std::min(0.5f, damp[j]);
+            rotC[j] = baseC[j] * g;
+            rotS[j] = baseS[j] * g;
+        }
+    }
+
+    // High partials die first: drop finished groups from the top so long notes get cheap.
+    void retireModes() {
+        const float floorLevel = 4.0e-7f / std::max(1e-9f, outScale);
+        while (numModes > 0) {
+            float mx = 0.0f;
+            for (int j = numModes - 4; j < numModes; ++j)
+                mx = std::max(mx, (std::abs(re[j]) + std::abs(im[j])) * std::abs(bridge[j]));
+            if (mx > floorLevel) break;
+            for (int j = numModes - 4; j < numModes; ++j) re[j] = im[j] = 0.0f;
+            numModes -= 4;
+        }
+    }
+
+    using Arr = std::array<float, kMaxModes>;
+    alignas(16) Arr re{}; alignas(16) Arr im{};
+    alignas(16) Arr rotC{}; alignas(16) Arr rotS{};
+    alignas(16) Arr baseC{}; alignas(16) Arr baseS{};
+    alignas(16) Arr subC{}; alignas(16) Arr subS{};
+    alignas(16) Arr inRe{}; alignas(16) Arr inIm{};
+    alignas(16) Arr contact{}; alignas(16) Arr bridge{}; alignas(16) Arr damp{};
+    int numModes = 0;
 
     double sampleRate = 48000.0;
-    bool active = false;
-    bool keyHeld = false;
-    bool sustained = false;
-    bool sostenutoHeld = false;
-    bool hasDamper = true;
-    int midiNote = -1;
-    int numPartials = 0;
-    uint64_t ageSamples = 0;
-    int silentSamples = 0;
+    int subSteps = 4;
+    bool active = false, keyHeld = false, sostenutoHeld = false, hasDamper = true;
+    int midiNote = -1, quietChunks = 0;
+    float level = 0.0f, damperPos = 0.0f, damperTarget = 0.0f;
+    float gainA = 0.7f, gainB = 0.7f, outScale = 1.0f;
 
-    float unaCorda = 0.0f;
-    float basePan = 0.0f;
-    float envFollower = 0.0f;
-    float attackEnv = 0.0f;
-    float attackAlpha = 0.04f;
+    bool hammerOn = false;
+    int hammerSteps = 0, maxHammerSteps = 0;
+    double feltNoise = 0, hammerPos = 0, hammerVel = 0, hammerMass = 0.003, feltK = 1e9, feltP = 2.5, prevCompression = 0;
 
-    float damperPos = 0.0f;
-    float targetDamperPos = 0.0f;
-
-    std::array<PartialMode, kMaxPartials> partials{};
-
-    int impactSamplesLeft = 0;
-    int impactTotalSamples = 1;
-    float impactGain = 0.0f;
-    float impLpCoeff = 0.7f;
-    float impHpCoeff = 0.97f;
-    float impLp1 = 0.0f, impLp2 = 0.0f;
-    float impHpX1 = 0.0f, impHpY1 = 0.0f;
-
-    uint32_t rngState = 1234567u;
+    float phantomGain = 0, phantomHp = 0, hpX1 = 0, hpY1 = 0, hpX2 = 0, hpY2 = 0;
+    Resonator longRes[2];
+    float thudEnv = 0, thudDecay = 0, thudAttack = 0, thudLpCoeff = 0, thudLp1 = 0, thudLp2 = 0;
+    uint32_t rng = 1, feltRng = 1;
 };
 
 } // namespace aether

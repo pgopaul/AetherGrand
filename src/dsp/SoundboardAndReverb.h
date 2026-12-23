@@ -1,7 +1,6 @@
 #pragma once
 
-#include "PianoParams.h"
-#include "PianoVoice.h"
+#include "PianoPhysics.h"
 #include "SoundboardConvolver.h"
 #include <algorithm>
 #include <array>
@@ -94,233 +93,154 @@ struct Biquad {
     }
 };
 
-// Short Schroeder Allpass Plate Diffuser: smears raw waveguide spike coherence into the
-// dense, hollow, woody acoustic projection of a 9-foot spruce piano soundboard!
-struct PlateDiffuser {
-    static constexpr int kMaxDelay = 512;
-    static constexpr int kMask = kMaxDelay - 1;
-    std::array<float, kMaxDelay> buf{};
-    int writeIdx = 0;
-    int delayLen = 32;
-    float g = 0.45f;
-
-    void configure(double sr, double delayMs, float feedback) {
-        delayLen = std::clamp(static_cast<int>(std::round(delayMs * 0.001 * sr)), 4, kMaxDelay - 2);
-        g = std::clamp(feedback, -0.75f, 0.75f);
-    }
-
-    void reset() { buf.fill(0.0f); writeIdx = 0; }
-
-    inline float process(float x) {
-        const int rPos = (writeIdx - delayLen) & kMask;
-        const float d = buf[rPos];
-        const float w = x + g * d;
-        buf[writeIdx] = (std::abs(w) < 1e-22f) ? 0.0f : w;
-        writeIdx = (writeIdx + 1) & kMask;
-        return d - g * w;
-    }
-};
-
-// Spruce Concert Grand Soundboard Model + Lid Acoustics:
-// - Real-time Partitioned FFT 2D Sitka Spruce Soundboard + Maple Rim + Open Lid Convolution (~220 wood plate modes!)
-// - Concert grand bridge radiation EQ + Lid Position filter (closed / half-stick / full open)
+// Soundboard radiation followed by the lid (closed / half stick / full stick) and a body tilt.
 class SoundboardProcessor {
 public:
     void prepare(double sr) {
         sampleRate = std::max(22050.0, sr);
         convolver.prepare(sampleRate);
-
-        // Clean acoustic grand tonal balance
-        warmthL.setPeaking(sampleRate, 185.0, 0.85, 2.0);
-        warmthR.setPeaking(sampleRate, 185.0, 0.85, 2.0);
-        dipL.setPeaking(sampleRate, 540.0, 1.10, -1.8);
-        dipR.setPeaking(sampleRate, 540.0, 1.10, -1.8);
-        presenceL.setPeaking(sampleRate, 2400.0, 0.85, 2.2);
-        presenceR.setPeaking(sampleRate, 2400.0, 0.85, 2.2);
-        subHpL.setHighpass(sampleRate, 26.0, 0.707);
-        subHpR.setHighpass(sampleRate, 26.0, 0.707);
-
-        updateLid(0.85f);
+        cachedLid = cachedBody = -1.0f;
         reset();
     }
 
     void reset() {
         convolver.reset();
-        warmthL.reset(); warmthR.reset();
-        dipL.reset(); dipR.reset();
-        presenceL.reset(); presenceR.reset();
-        lidLpL.reset(); lidLpR.reset();
-        lidShelfL.reset(); lidShelfR.reset();
-        subHpL.reset(); subHpR.reset();
+        for (auto& c : filters) for (auto& f : c) f.reset();
     }
 
-    void updateLid(float lidPos) {
-        if (std::abs(lidPos - cachedLid) < 0.005f) return;
-        cachedLid = std::clamp(lidPos, 0.0f, 1.0f);
+    int samplesToBoundary() const { return convolver.samplesToBoundary(); }
+    double powerAt(double hz, double ga, double gb) const { return convolver.powerAt(hz, ga, gb); }
 
-        const double lpHz = 1850.0 * std::pow(10.5, static_cast<double>(cachedLid));
-        const double shelfDb = -5.2 + 7.2 * static_cast<double>(cachedLid);
+    static double radiation(double hz) { return SoundboardConvolver::radiation(hz); }
 
-        lidLpL.setLowpass(sampleRate, std::min(lpHz, sampleRate * 0.44), 0.707);
-        lidLpR.setLowpass(sampleRate, std::min(lpHz, sampleRate * 0.44), 0.707);
-        lidShelfL.setHighShelf(sampleRate, 2800.0, shelfDb);
-        lidShelfR.setHighShelf(sampleRate, 2800.0, shelfDb);
-    }
-
-    inline void processStereo(float& l, float& r, float bodyAmount, float lidPos) {
-        updateLid(lidPos);
-
-        // 1. 220-mode 2D Sitka Spruce Soundboard + Rim/Lid Partitioned FFT Convolution!
-        convolver.processStereo(l, r, bodyAmount);
-
-        // 2. Concert grand tonal radiation + lid acoustics + subsonic protection
-        l = subHpL.process(lidShelfL.process(lidLpL.process(presenceL.process(dipL.process(warmthL.process(l))))));
-        r = subHpR.process(lidShelfR.process(lidLpR.process(presenceR.process(dipR.process(warmthR.process(r))))));
+    void process(const float* a, const float* b, float* l, float* r, int n, float body, float lid) {
+        update(body, lid);
+        convolver.process(a, b, l, r, n);
+        for (int i = 0; i < n; ++i) {
+            for (auto& f : filters[0]) l[i] = f.process(l[i]);
+            for (auto& f : filters[1]) r[i] = f.process(r[i]);
+        }
     }
 
 private:
+    void update(float body, float lid) {
+        if (std::abs(lid - cachedLid) > 0.004f) {
+            cachedLid = lid;
+            const double lp = std::min(1900.0 * std::pow(11.5, static_cast<double>(lid)), sampleRate * 0.44);
+            for (auto& c : filters) {
+                c[0].setLowpass(sampleRate, lp, 0.6);
+                c[1].setHighShelf(sampleRate, 2300.0, (lid - 0.85) * 9.0);
+            }
+        }
+        if (std::abs(body - cachedBody) > 0.004f) {
+            cachedBody = body;
+            for (auto& c : filters) c[2].setPeaking(sampleRate, 210.0, 0.6, (body - 0.58) * 11.0);
+        }
+    }
+
     double sampleRate = 48000.0;
-    float cachedLid = -1.0f;
+    float cachedLid = -1.0f, cachedBody = -1.0f;
     SoundboardConvolver convolver;
-    Biquad warmthL, warmthR;
-    Biquad dipL, dipR;
-    Biquad presenceL, presenceR;
-    Biquad lidLpL, lidLpR;
-    Biquad lidShelfL, lidShelfR;
-    Biquad subHpL, subHpR;
+    std::array<std::array<Biquad, 3>, 2> filters{};
 };
 
-// Lush 8-Channel Hadamard Feedback Delay Network (FDN) Concert Hall Reverb
-// Zero external IR files; smooth, metallic-free concert hall acoustics with air absorption.
+// Room/hall: per-channel allpass diffusion into a 16-line Hadamard feedback delay network.
 class ConcertHallFDN {
 public:
-    static constexpr int kChannels = 8;
-    static constexpr int kMaxDelay = 8192;
-    static constexpr int kMask = kMaxDelay - 1;
+    static constexpr int kLines = 16;
 
     void prepare(double sr) {
         sampleRate = std::max(22050.0, sr);
+        int size = 1;
+        while (size < static_cast<int>(0.16 * sampleRate) + 8) size <<= 1;
+        mask = size - 1;
+        for (auto& b : lines) b.assign(static_cast<size_t>(size), 0.0f);
+        for (auto& c : pre) c.assign(static_cast<size_t>(size), 0.0f);
+        for (auto& c : diff) for (auto& d : c) d.assign(static_cast<size_t>(size), 0.0f);
+        cachedSize = -1.0f;
         updateRoomSize(0.58f);
         reset();
     }
 
     void reset() {
-        for (int c = 0; c < kChannels; ++c) {
-            buffers[c].fill(0.0f);
-            writeIdx[c] = 0;
-            dampState[c] = 0.0f;
-        }
-        preDelayBufL.fill(0.0f);
-        preDelayBufR.fill(0.0f);
-        preIdx = 0;
+        for (auto& b : lines) std::fill(b.begin(), b.end(), 0.0f);
+        for (auto& c : pre) std::fill(c.begin(), c.end(), 0.0f);
+        for (auto& c : diff) for (auto& d : c) std::fill(d.begin(), d.end(), 0.0f);
+        lp.fill(0.0f); hpState.fill(0.0f);
+        w = 0;
     }
 
-    void updateRoomSize(float roomSize) {
-        if (std::abs(roomSize - cachedSize) < 0.005f) return;
-        cachedSize = std::clamp(roomSize, 0.0f, 1.0f);
-
-        // Mutually prime base delay times in ms (23 ms .. 68 ms), scaled by room size
-        static constexpr double baseMs[kChannels] = { 23.7, 29.3, 35.1, 41.9, 48.7, 55.3, 61.7, 68.9 };
-        const double sizeScale = 0.55 + 0.95 * static_cast<double>(cachedSize);
-        const double rt60 = 0.75 + 3.4 * static_cast<double>(cachedSize) * static_cast<double>(cachedSize);
-
-        for (int c = 0; c < kChannels; ++c) {
-            const double dMs = baseMs[c] * sizeScale;
-            delayLen[c] = std::clamp(static_cast<int>(std::round(dMs * 0.001 * sampleRate)), 32, kMaxDelay - 4);
-            const double loopSec = static_cast<double>(delayLen[c]) / sampleRate;
-            feedbackGain[c] = static_cast<float>(std::clamp(std::pow(10.0, -3.0 * loopSec / rt60), 0.45, 0.965));
-        }
-
-        // Air absorption high-frequency damping inside reverb loop
-        const double airCutHz = 6500.0 - 2400.0 * static_cast<double>(cachedSize);
-        dampCoeff = static_cast<float>(std::exp(-kTwoPi * airCutHz / sampleRate));
-
-        // Pre-delay (8 ms .. 26 ms) for clarity and realistic concert hall distance
-        preDelaySamples = std::clamp(static_cast<int>((0.008 + 0.018 * cachedSize) * sampleRate), 16, kPreMax - 2);
-    }
-
-    inline void processStereo(float& l, float& r, float mix, float roomSize) {
+    void process(float* l, float* r, int n, float mix, float roomSize) {
         updateRoomSize(roomSize);
         if (mix <= 0.0005f) return;
-
-        // Pre-delay
-        preDelayBufL[preIdx] = l;
-        preDelayBufR[preIdx] = r;
-        const int pr = (preIdx - preDelaySamples) & (kPreMax - 1);
-        const float inL = preDelayBufL[pr];
-        const float inR = preDelayBufR[pr];
-        preIdx = (preIdx + 1) & (kPreMax - 1);
-
-        // Read all 8 delay lines & apply air absorption damping
-        float x[kChannels];
-        for (int c = 0; c < kChannels; ++c) {
-            const int rPos = (writeIdx[c] - delayLen[c]) & kMask;
-            const float raw = buffers[c][rPos];
-            dampState[c] = (1.0f - dampCoeff) * raw + dampCoeff * dampState[c];
-            x[c] = dampState[c] * feedbackGain[c];
+        const float dry = std::cos(mix * 0.35f * static_cast<float>(kPi));
+        const float wet = std::sin(mix * 0.5f * static_cast<float>(kPi)) * 0.80f;
+        for (int i = 0; i < n; ++i) {
+            const float in[2] = { l[i], r[i] };
+            float d[2];
+            for (int c = 0; c < 2; ++c) {
+                pre[c][w] = in[c];
+                float x = pre[c][(w - preDelay) & mask];
+                hpState[c] += hpCoeff * (x - hpState[c]);   // keep rumble out of the tail
+                x -= hpState[c];
+                for (int k = 0; k < 4; ++k) {
+                    const float z = diff[c][k][(w - diffLen[c][k]) & mask];
+                    const float v = x - 0.62f * z;
+                    diff[c][k][w] = v;
+                    x = z + 0.62f * v;
+                }
+                d[c] = x;
+            }
+            float x[kLines], outL = 0.0f, outR = 0.0f;
+            for (int k = 0; k < kLines; ++k) {
+                lp[k] += dampCoeff * (lines[k][(w - len[k]) & mask] - lp[k]);
+                x[k] = lp[k] * fb[k];
+                const float s = (k & 2) ? -x[k] : x[k];
+                if (k & 1) outR += s; else outL += s;
+            }
+            for (int h = 1; h < kLines; h <<= 1)
+                for (int a = 0; a < kLines; a += 2 * h)
+                    for (int b = a; b < a + h; ++b) {
+                        const float p = x[b], q = x[b + h];
+                        x[b] = p + q; x[b + h] = p - q;
+                    }
+            for (int k = 0; k < kLines; ++k)
+                lines[k][w] = 0.25f * x[k] + ((k & 4) ? -d[k & 1] : d[k & 1]) * 0.35f;
+            w = (w + 1) & mask;
+            l[i] = l[i] * dry + outL * wet;
+            r[i] = r[i] * dry + outR * wet;
         }
-
-        // Fast orthonormal 8x8 Walsh-Hadamard mixing matrix (factor 1/sqrt(8) = 0.35355339)
-        // Energy-preserving maximum diffusion!
-        float t0 = x[0] + x[1], t1 = x[0] - x[1];
-        float t2 = x[2] + x[3], t3 = x[2] - x[3];
-        float t4 = x[4] + x[5], t5 = x[4] - x[5];
-        float t6 = x[6] + x[7], t7 = x[6] - x[7];
-
-        float u0 = t0 + t2, u1 = t1 + t3, u2 = t0 - t2, u3 = t1 - t3;
-        float u4 = t4 + t6, u5 = t5 + t7, u6 = t4 - t6, u7 = t5 - t7;
-
-        constexpr float invSqrt8 = 0.35355339f;
-        float m[kChannels] = {
-            (u0 + u4) * invSqrt8, (u1 + u5) * invSqrt8,
-            (u2 + u6) * invSqrt8, (u3 + u7) * invSqrt8,
-            (u0 - u4) * invSqrt8, (u1 - u5) * invSqrt8,
-            (u2 - u6) * invSqrt8, (u3 - u7) * invSqrt8
-        };
-
-        // Inject stereo input with alternating polarity into all 8 channels
-        const float inMid = 0.5f * (inL + inR);
-        const float inSide = 0.5f * (inL - inR);
-        const float inject[kChannels] = {
-            (inMid + inSide) * 0.35f,  (inMid - inSide) * 0.35f,
-            (inMid + inSide) * -0.35f, (inMid - inSide) * -0.35f,
-            inL * 0.35f,               inR * 0.35f,
-            -inL * 0.35f,              -inR * 0.35f
-        };
-
-        for (int c = 0; c < kChannels; ++c) {
-            float w = m[c] + inject[c];
-            if (std::abs(w) < 1e-22f) w = 0.0f;
-            buffers[c][writeIdx[c]] = w;
-            writeIdx[c] = (writeIdx[c] + 1) & kMask;
-        }
-
-        // Decorrelated stereo tap out
-        const float wetL = (x[0] + x[2] - x[4] + x[6]) * 0.38f;
-        const float wetR = (x[1] - x[3] + x[5] + x[7]) * 0.38f;
-
-        const float dryGain = std::cos(mix * 0.5f * static_cast<float>(kPi) * 0.7f);
-        const float wetGain = std::sin(mix * 0.5f * static_cast<float>(kPi)) * 0.95f;
-        l = l * dryGain + wetL * wetGain;
-        r = r * dryGain + wetR * wetGain;
     }
 
 private:
-    static constexpr int kPreMax = 4096;
+    void updateRoomSize(float size) {
+        if (std::abs(size - cachedSize) < 0.005f) return;
+        cachedSize = std::clamp(size, 0.0f, 1.0f);
+        static constexpr double ms[kLines] = { 31.3, 35.9, 38.7, 42.1, 45.7, 49.3, 53.9, 57.1,
+                                               61.9, 65.3, 70.7, 74.9, 79.3, 84.1, 89.9, 95.3 };
+        static constexpr double dms[2][4] = { { 4.31, 6.97, 10.13, 14.71 }, { 4.73, 6.37, 10.91, 13.93 } };
+        const double scale = 0.40 + 1.05 * cachedSize;
+        const double rt60 = 0.55 + 3.2 * cachedSize * cachedSize;
+        auto smp = [&](double m) { return std::clamp(static_cast<int>(m * 0.001 * sampleRate), 1, mask - 1); };
+        for (int k = 0; k < kLines; ++k) {
+            len[k] = smp(ms[k] * scale);
+            fb[k] = static_cast<float>(std::pow(10.0, -3.0 * len[k] / sampleRate / rt60));
+        }
+        for (int c = 0; c < 2; ++c) for (int k = 0; k < 4; ++k) diffLen[c][k] = smp(dms[c][k] * (0.6 + 0.6 * cachedSize));
+        dampCoeff = static_cast<float>(1.0 - std::exp(-kTwoPi * (7500.0 - 2500.0 * cachedSize) / sampleRate));
+        hpCoeff = static_cast<float>(1.0 - std::exp(-kTwoPi * 90.0 / sampleRate));
+        preDelay = smp(6.0 + 16.0 * cachedSize);
+    }
+
     double sampleRate = 48000.0;
-    float cachedSize = -1.0f;
-    float dampCoeff = 0.3f;
-
-    std::array<std::array<float, kMaxDelay>, kChannels> buffers{};
-    std::array<int, kChannels> writeIdx{};
-    std::array<int, kChannels> delayLen{};
-    std::array<float, kChannels> feedbackGain{};
-    std::array<float, kChannels> dampState{};
-
-    std::array<float, kPreMax> preDelayBufL{};
-    std::array<float, kPreMax> preDelayBufR{};
-    int preIdx = 0;
-    int preDelaySamples = 512;
+    float cachedSize = -1.0f, dampCoeff = 0.5f, hpCoeff = 0.01f;
+    int mask = 1, w = 0, preDelay = 1;
+    std::array<std::vector<float>, kLines> lines;
+    std::vector<float> pre[2], diff[2][4];
+    std::array<int, kLines> len{};
+    std::array<float, kLines> fb{}, lp{};
+    std::array<float, 2> hpState{};
+    int diffLen[2][4]{};
 };
 
 } // namespace aether

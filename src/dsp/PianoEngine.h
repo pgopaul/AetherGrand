@@ -13,7 +13,7 @@
 
 namespace aether {
 
-// Complete 64-voice physically modeled Acoustic Grand Piano Engine
+// 64-voice physically modelled grand: struck strings -> bridge -> soundboard -> room.
 // Zero heap allocation during audio processing; safe for real-time DAW audio threads.
 class PianoEngine {
 public:
@@ -29,8 +29,9 @@ public:
     void prepare(double sr) {
         sampleRate = std::max(22050.0, sr);
         for (auto& v : *voices) v.prepare(sampleRate);
-        sympathetic->prepare(sampleRate, params.stretchTuning);
+        sympathetic->prepare(sampleRate, params);
         soundboard->prepare(sampleRate);
+        computeVoicing();
         reverb->prepare(sampleRate);
 
         // Pedal mechanical whoosh bandpass filter
@@ -40,7 +41,7 @@ public:
         sustainPedal = 0.0f;
         sostenutoPedal = false;
         unaCordaPedal = 0.0f;
-        lastStretchForHarp = params.stretchTuning;
+        harpParams = params;
         pedalWhooshSamples = 0;
         scopeBuffer.fill(0.0f);
         scopeWritePos.store(0, std::memory_order_relaxed);
@@ -61,9 +62,11 @@ public:
 
     void setParams(const PianoParams& newParams) {
         params = newParams;
-        if (std::abs(params.stretchTuning - lastStretchForHarp) > 0.02f) {
-            sympathetic->reconfigure(params.stretchTuning);
-            lastStretchForHarp = params.stretchTuning;
+        auto moved = [](float a, float b) { return std::abs(a - b) > 0.02f; };
+        if (moved(params.stretchTuning, harpParams.stretchTuning) || moved(params.inharmonicity, harpParams.inharmonicity)
+            || moved(params.decayScale, harpParams.decayScale)) {
+            sympathetic->reconfigure(params);
+            harpParams = params;
         }
     }
 
@@ -111,18 +114,18 @@ public:
         }
 
         if (chosen) {
-            ++noteCounter;
-            chosen->noteOn(midiNote, velocity, unaCordaPedal, params, noteCounter * 747796405u + 2891336453u);
+            chosen->noteOn(midiNote, velocity, unaCordaPedal, params, voicing[midiNote - 21], colour[midiNote - 21]);
         }
     }
 
     void noteOff(int midiNote) {
         if (midiNote < 21 || midiNote > 108) return;
         sympathetic->setKeyHeld(midiNote, false);
-        const bool pedDown = (sustainPedal >= 0.15f);
+        const bool pedDown = (sustainPedal >= 0.12f);
         for (auto& v : *voices) {
             if (v.isActive() && v.getMidiNote() == midiNote && v.isKeyHeld()) {
                 v.noteOff(pedDown);
+                v.updatePedal(sustainPedal, sostenutoPedal); // half-pedal position applies at once
             }
         }
     }
@@ -174,69 +177,63 @@ public:
         activeVoiceCount.store(activeCount, std::memory_order_relaxed);
 
         int sWrite = scopeWritePos.load(std::memory_order_relaxed);
+        std::array<bool, 88> sounding{};
 
-        for (int n = 0; n < numSamples; ++n) {
-            float mixL = 0.0f;
-            float mixR = 0.0f;
-            float bridgeSum = 0.0f;
+        for (int done = 0; done < numSamples;) {
+            const int n = std::min(numSamples - done, soundboard->samplesToBoundary());
+            alignas(16) float busA[kChunk] = {}, busB[kChunk] = {}, bridge[kChunk];
 
-            // Feed small fraction of previous sample's bridge force back into held/open voices
-            const float voiceSympFeed = prevBridgeSum * params.sympatheticRes * 0.12f;
-
+            // 1. Struck strings push on the bridge
+            sounding.fill(false);
             for (auto& v : *voices) {
-                if (v.isActive()) {
-                    v.processSample(voiceSympFeed, params.stereoWidth, mixL, mixR, bridgeSum);
-                }
+                if (!v.isActive()) continue;
+                sounding[static_cast<size_t>(v.getMidiNote() - 21)] = true;
+                v.process(busA, busB, n);
             }
-            prevBridgeSum = std::clamp(bridgeSum, -4.0f, 4.0f);
 
-            // Dedicated 36-string sympathetic resonance harp (rings out when pedal is down or keys silently held)
-            sympathetic->processSample(prevBridgeSum, sustainPedal, params.sympatheticRes, mixL, mixR);
+            // 2. The moving bridge excites every other undamped string
+            for (int i = 0; i < n; ++i) bridge[i] = 0.7f * (busA[i] + busB[i]);
+            sympathetic->process(bridge, busA, busB, n, sustainPedal, params.sympatheticRes, sounding);
 
-            // Mechanical damper pedal felt whoosh
-            if (pedalWhooshSamples > 0) {
+            // 3. Damper felt lifting off / landing on the strings
+            for (int i = 0; i < n && pedalWhooshSamples > 0; ++i, --pedalWhooshSamples) {
                 const float u = static_cast<float>(pedalWhooshSamples) / static_cast<float>(pedalWhooshTotal);
-                const float env = std::sin(u * static_cast<float>(kPi));
                 rngState = rngState * 1664525u + 1013904223u;
                 const float wn = static_cast<float>(static_cast<int32_t>(rngState)) * (1.0f / 2147483648.0f);
-                const float whoosh = pedalWhooshFilter.process(wn * env) * pedalWhooshGain;
-                mixL += whoosh;
-                mixR += whoosh;
-                --pedalWhooshSamples;
+                const float whoosh = pedalWhooshFilter.process(wn * std::sin(u * static_cast<float>(kPi))) * pedalWhooshGain;
+                busA[i] += whoosh;
+                busB[i] += whoosh;
             }
 
-            // Spruce soundboard modal body + lid radiation
-            soundboard->processStereo(mixL, mixR, params.soundboardBody, params.lidPosition);
+            // 4. Everything audible radiates from the soundboard: there is no direct string signal
+            float* l = outL + done;
+            float* r = outR + done;
+            soundboard->process(busA, busB, l, r, n, params.soundboardBody, params.lidPosition);
+            const float side = 0.25f + params.stereoWidth;
+            for (int i = 0; i < n; ++i) {
+                const float mid = 0.5f * (l[i] + r[i]), sd = 0.5f * (l[i] - r[i]) * side;
+                l[i] = mid + sd;
+                r[i] = mid - sd;
+            }
+            reverb->process(l, r, n, params.reverbMix, params.reverbSize);
 
-            // Built-in Concert Hall FDN Reverb
-            reverb->processStereo(mixL, mixR, params.reverbMix, params.reverbSize);
-
-            // Output gain + gentle analog soft-clipping safety limiter (prevents harsh digital clipping on huge chords)
-            float finalL = mixL * params.outputGain * 0.78f;
-            float finalR = mixR * params.outputGain * 0.78f;
-
+            // 5. Output gain and safety limiter
             auto softLimit = [](float x) -> float {
                 const float ax = std::abs(x);
                 if (ax <= 0.85f) return x;
-                const float excess = ax - 0.85f;
-                const float shaped = 0.85f + 0.145f * std::tanh(excess / 0.145f);
+                const float shaped = 0.85f + 0.145f * std::tanh((ax - 0.85f) / 0.145f);
                 return (x >= 0.0f) ? shaped : -shaped;
             };
-
-            finalL = softLimit(finalL);
-            finalR = softLimit(finalR);
-
-            outL[n] = finalL;
-            outR[n] = finalR;
-
-            const float absMax = std::max(std::abs(finalL), std::abs(finalR));
-            if (absMax > blockPeak) blockPeak = absMax;
-
-            // Subsample oscilloscope ring buffer (every 2nd sample -> ~21 ms window at 48 kHz)
-            if ((n & 1) == 0) {
-                scopeBuffer[sWrite] = 0.5f * (finalL + finalR);
-                sWrite = (sWrite + 1) & (kScopeSize - 1);
+            for (int i = 0; i < n; ++i) {
+                l[i] = softLimit(l[i] * params.outputGain);
+                r[i] = softLimit(r[i] * params.outputGain);
+                blockPeak = std::max(blockPeak, std::max(std::abs(l[i]), std::abs(r[i])));
+                if (((done + i) & 1) == 0) {
+                    scopeBuffer[sWrite] = 0.5f * (l[i] + r[i]);
+                    sWrite = (sWrite + 1) & (kScopeSize - 1);
+                }
             }
+            done += n;
         }
 
         scopeWritePos.store(sWrite, std::memory_order_relaxed);
@@ -255,7 +252,44 @@ public:
         }
     }
 
+    // The convolution soundboard answers one internal block late
+    static constexpr int getLatencySamples() { return kChunk; }
+
 private:
+    // Regulate the instrument: even out how strongly each key happens to couple to the board, the
+    // way a technician voices a piano, then apply the keyboard's overall loudness contour.
+    void computeVoicing() {
+        PianoParams neutral;
+        for (int key = 0; key < 88; ++key) {
+            const int note = key + 21;
+            const KeyPhysics k = makeKeyPhysics(note, neutral);
+            float a, b;
+            bridgePosition(note, a, b);
+            double p = 0.0, wsum = 0.0;
+            auto& col = colour[static_cast<size_t>(key)];
+            col.fill(1.0f);
+            for (int n = 1; n <= PianoVoice::kMaxPartials; ++n) {
+                const double f = partialFreq(k, n);
+                if (f > std::min(12000.0, 0.45 * sampleRate)) break;
+                // Soften the board's deepest peaks and holes, so no partial of any key vanishes
+                const double pw = soundboard->powerAt(f, a, b), mean = SoundboardProcessor::radiation(f);
+                const double c = std::clamp(std::pow(mean * mean / pw, 0.5 * 0.92), 0.2, 6.0);
+                col[static_cast<size_t>(n - 1)] = static_cast<float>(c);
+                if (n > 12) continue;
+                const double w = std::pow(std::sin(n * kPi * k.strikePos), 2.0) * std::pow(1.0 + f / 900.0, -2.6);
+                p += w * pw * c * c;
+                wsum += w;
+            }
+            voicing[static_cast<size_t>(key)] = static_cast<float>(kOutputCalibration * interpKey(note, kKeyLoudness, true)
+                                                                   / std::sqrt(p / wsum));
+        }
+    }
+
+    static constexpr double kOutputCalibration = 0.008;
+    static constexpr std::array<double, 5> kKeyLoudness = { 1.70, 1.55, 1.15, 0.62, 0.65 };
+    std::array<float, 88> voicing{};
+    std::array<std::array<float, PianoVoice::kMaxPartials>, 88> colour{};
+
     double sampleRate = 48000.0;
     PianoParams params;
     std::unique_ptr<std::array<PianoVoice, kMaxVoices>> voices;
@@ -266,9 +300,7 @@ private:
     float sustainPedal = 0.0f;
     bool sostenutoPedal = false;
     float unaCordaPedal = 0.0f;
-    float prevBridgeSum = 0.0f;
-    float lastStretchForHarp = 0.65f;
-    uint32_t noteCounter = 1;
+    PianoParams harpParams;
     uint32_t rngState = 987654321u;
 
     Biquad pedalWhooshFilter;
